@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { describeError } from "../lib/errors";
+import { focusComposer, imagePasteFiles } from "../lib/composer-input";
 
 import { visibleMessages } from "../lib/chat-state";
 import {
@@ -112,17 +113,21 @@ export function Composer() {
     el.style.height = `${Math.min(el.scrollHeight, expanded ? 180 : 96)}px`;
   }, [text, expanded, attachments.length]);
 
-  // 悬浮窗被唤出时把焦点直接放到输入框 —— 「呼出即可打字」。
+  // 唤起只是重新显示原窗口，组件不会重新挂载。取词失败也会先发 window-shown。
+  const phase = useUi((s) => s.phase);
   useEffect(() => {
-    areaRef.current?.focus();
-  }, []);
+    if (phase !== "entering") return;
+    // 若用户还在编辑历史消息或搜索，请保留相应输入框的焦点。
+    if (document.activeElement?.matches("input, textarea, [contenteditable=true]")) return;
+    focusComposer(areaRef.current, useUi.getState().settingsOpen, useCompare.getState().open);
+  }, [phase]);
 
   // 划词取词：把抓到的文本追加进输入框（已有草稿则换行追加）。
   useEffect(() => {
     if (injectedInput == null) return;
     setText((prev) => (prev.trim() ? `${prev}\n${injectedInput}` : injectedInput));
     useUi.getState().consumeInjectedInput();
-    areaRef.current?.focus();
+    focusComposer(areaRef.current, useUi.getState().settingsOpen, useCompare.getState().open);
   }, [injectedInput]);
 
   /**
@@ -296,9 +301,8 @@ export function Composer() {
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files);
-    // 只有真的带图时才拦截，否则会破坏正常的文字粘贴。
-    if (files.some((file) => file.type.startsWith("image/"))) {
+    const files = imagePasteFiles(event.clipboardData);
+    if (files.length > 0) {
       event.preventDefault();
       void addFiles(files);
     }
