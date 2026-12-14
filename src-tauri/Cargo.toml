@@ -7,7 +7,8 @@ edition = "2021"
 
 [lib]
 name = "fuyu_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Windows desktop executable only. No mobile or C ABI library is bundled.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
