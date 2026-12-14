@@ -1,24 +1,20 @@
 //! 划词取词：按 `Alt+Q` 抓取「其他程序中选中的文本」，唤起窗口并填入输入框。
 //!
-//! Windows 没有「读当前选区」的公开 API，所以业界通行做法（uTools、Snipaste…）
-//! 是：**记住剪贴板 → 模拟 Ctrl+C → 轮询剪贴板 → 还原剪贴板**。
-//!
-//! 已知限制：模拟按键无法到达管理员权限（UAC 提升）的窗口 —— Windows 会挡住
-//! 从普通完整性进程发往更高完整性进程的 `SendInput`。这时我们**明确报错**，
-//! 而不是静默失败。
+//! 优先通过 UI Automation 读取选区。控件不提供文字选区接口时，
+//! 根据控件选择对应的复制快捷键。整个过程只在用户触发快捷键时运行。
 
 use std::time::Duration;
 
 use tauri::Emitter;
 
 /// 等目标程序把复制结果放进剪贴板的最长时间。
-const POLL_TIMEOUT: Duration = Duration::from_millis(800);
+const POLL_TIMEOUT: Duration = Duration::from_millis(1350);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// 等热键的修饰键（Alt / Shift / Win）松开的最长时间。
 ///
 /// 热键触发时 Alt 还物理按着，此时注入的 Ctrl+C 会变成 Alt+Ctrl+C，
 /// 没有程序会把它当「复制」。等用户松手再发。
-const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(600);
+const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// 热键入口：抓选区 → 唤起窗口 → 把文本交给前端。
 ///
@@ -44,42 +40,253 @@ pub fn trigger(app: &tauri::AppHandle) {
     });
 }
 
-/// 抓取当前选区。阻塞（剪贴板 + 轮询），必须在阻塞任务里调用。
+/// UIA 成功但选区为空时通常不模拟复制。Chromium 虚拟编辑器和终端例外。
+#[cfg(any(windows, test))]
+enum Selection {
+    Read(String),
+    Password,
+    Terminal,
+    Unsupported,
+}
+
+#[cfg(any(windows, test))]
+fn resolve_selection(
+    selection: Selection,
+    window_class: &str,
+    copy: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    match selection {
+        Selection::Password => Err("无法在密码框中取词".into()),
+        Selection::Read(text) if text.trim().is_empty() => match window_class {
+            "native-edit-context" | "xterm-helper-textarea" | "Chrome_WidgetWin_1" => copy(),
+            _ => Err("请先选中文字再取词".into()),
+        },
+        Selection::Read(text) => Ok(text.trim().to_string()),
+        // 在命令行里 Ctrl+C 可能中断正在执行的任务，仍允许直接读取选区。
+        Selection::Terminal => Err("终端未提供选区，为避免中断命令，请手动复制文字".into()),
+        Selection::Unsupported if is_terminal(window_class) => {
+            Err("终端未提供选区，为避免中断命令，请手动复制文字".into())
+        }
+        Selection::Unsupported => copy(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_terminal(class: &str) -> bool {
+    [
+        "ConsoleWindowClass",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "mintty",
+        "PuTTY",
+        "VirtualConsoleClass",
+        "VirtualConsoleClassMain",
+        "wezterm-gui",
+        "Alacritty",
+    ]
+    .iter()
+    .any(|name| class.eq_ignore_ascii_case(name))
+}
+
+#[cfg(windows)]
+fn read_selection(control: &mut String) -> Selection {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+    };
+
+    // 热键任务由线程池执行。S_OK 和 S_FALSE 都要配对释放，接口先于 COM 释放。
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return Selection::Unsupported;
+        }
+        let _com = ComGuard;
+        let api: windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+        let Ok(api) = api else {
+            return Selection::Unsupported;
+        };
+        let Ok(element) = api.GetFocusedElement() else {
+            return Selection::Unsupported;
+        };
+        if element.CurrentIsPassword().is_ok_and(|value| value.as_bool()) {
+            return Selection::Password;
+        }
+
+        *control = element.CurrentClassName().map(|s| s.to_string()).unwrap_or_default();
+        let selected = || -> windows::core::Result<String> {
+            let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+            let ranges = pattern.GetSelection()?;
+            let mut result = String::new();
+            for i in 0..ranges.Length()? {
+                let text = ranges.GetElement(i)?.GetText(-1)?.to_string();
+                if !text.is_empty() {
+                    if !result.is_empty() {
+                        result.push('\n');
+                    }
+                    result.push_str(&text);
+                }
+            }
+            Ok(result)
+        };
+        match selected() {
+            Ok(text) => Selection::Read(text),
+            Err(_) if is_terminal(control) && control != "xterm-helper-textarea" => {
+                Selection::Terminal
+            }
+            Err(_) => Selection::Unsupported,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyKey {
+    CtrlC,
+    CtrlInsert,
+    CtrlShiftF11,
+}
+
+// VS Code 的两个控件都可能报告一个长度为零的 UIA 范围。
+// VS Code 的 Ctrl+Shift+F11 仅绑定终端复制，防止焦点切换导致打开外部终端。
+#[cfg(any(windows, test))]
+fn copy_key(window: &str, control: &str, vscode: bool) -> Option<CopyKey> {
+    if is_terminal(window) || is_terminal(control) {
+        return None;
+    }
+    if control == "xterm-helper-textarea" {
+        return vscode.then_some(CopyKey::CtrlShiftF11);
+    }
+    if window.starts_with("Chrome_WidgetWin_") || control == "native-edit-context" {
+        return Some(CopyKey::CtrlInsert);
+    }
+    Some(CopyKey::CtrlC)
+}
+
+#[cfg(windows)]
+fn is_vscode(target: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut path = [0u16; 1024];
+        let mut size = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()), &mut size);
+        let _ = CloseHandle(process);
+        ok.is_ok() && String::from_utf16_lossy(&path[..size as usize])
+            .rsplit('\\').next().is_some_and(|exe| {
+                exe.eq_ignore_ascii_case("Code.exe") || exe.eq_ignore_ascii_case("Code - Insiders.exe")
+            })
+    }
+}
+
+/// 抓取当前选区。UIA 和剪贴板操作都在阻塞任务里完成。
+#[cfg(windows)]
 pub fn capture_selection() -> Result<String, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+
+    let target = unsafe { GetForegroundWindow() };
+    let mut class = [0; 128];
+    let size = unsafe { GetClassNameW(target, &mut class) };
+    if size <= 0 {
+        return Err("找不到取词窗口，请重新选择文字".into());
+    }
+    let class = String::from_utf16_lossy(&class[..size as usize]);
+    let mut control = String::new();
+    let mut selection = read_selection(&mut control);
+    // Chromium 首次打开辅助功能树时，焦点可能暂时是空白的 View。
+    if class.starts_with("Chrome_WidgetWin_") && (control == "View" || control.is_empty())
+        && matches!(selection, Selection::Unsupported)
+    {
+        std::thread::sleep(Duration::from_millis(130));
+        if unsafe { GetForegroundWindow() } != target {
+            return Err("前台窗口已切换，请重新选择文字".into());
+        }
+        selection = read_selection(&mut control);
+    }
+    if unsafe { GetForegroundWindow() } != target {
+        return Err("前台窗口已切换，请重新选择文字".into());
+    }
+    let context = match control.as_str() {
+        "xterm-helper-textarea" | "native-edit-context" => control.as_str(),
+        _ => &class,
+    };
+    resolve_selection(selection, context, || {
+        let code_terminal = control == "xterm-helper-textarea" && is_vscode(target);
+        let key = copy_key(&class, &control, code_terminal)
+            .ok_or("终端未提供选区，请使用终端的复制菜单后手动粘贴")?;
+        copy_selection(target, key)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn capture_selection() -> Result<String, String> {
+    Err("当前平台暂不支持划词取词".into())
+}
+
+#[cfg(windows)]
+fn copy_selection(target: windows::Win32::Foundation::HWND, key: CopyKey) -> Result<String, String> {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    if !wait_for_modifier_release(MODIFIER_RELEASE_TIMEOUT) {
+        return Err("请松开快捷键后重试".into());
+    }
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板：{e}"))?;
     let previous = clipboard.get_text().ok();
-
-    wait_for_modifier_release(MODIFIER_RELEASE_TIMEOUT);
-    send_copy()?;
+    if unsafe { GetForegroundWindow() } != target {
+        return Err("前台窗口已切换，请重新选择文字".into());
+    }
+    let before = unsafe { GetClipboardSequenceNumber() };
+    send_copy(key)?;
 
     let deadline = std::time::Instant::now() + POLL_TIMEOUT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(POLL_INTERVAL);
+        if unsafe { GetForegroundWindow() } != target {
+            return Err("前台窗口已切换，请重新选择文字".into());
+        }
+        let after = unsafe { GetClipboardSequenceNumber() };
+        if before == after {
+            continue;
+        }
         let Ok(text) = clipboard.get_text() else {
             continue;
         };
-        if !is_fresh_copy(previous.as_deref(), &text) {
+        if !is_fresh_copy(before, after, &text) || unsafe { GetClipboardSequenceNumber() } != after {
             continue;
         }
         restore(&mut clipboard, previous);
         return Ok(text.trim().to_string());
     }
 
-    restore(&mut clipboard, previous);
-    Err("未能获取选中文本：请先在目标程序里选中文字；管理员权限窗口无法通过热键取词".into())
+    Err("没有收到选文。请选好文字后轻按并松开 Alt+Q，或先手动复制再粘贴。".into())
 }
 
-/// 剪贴板里现在的内容，能不能证明「这次 Ctrl+C 确实复制到了东西」？
-///
-/// 两个必要条件：
-/// 1. 非空（空白也算没复制到 —— 用户可能只选中了空格）；
-/// 2. 与按热键前的内容**不同**。相同就说明复制压根没发生（没选中任何东西，
-///    或者目标窗口被 UAC 挡住），此时等下去也是白等。
-fn is_fresh_copy(previous: Option<&str>, current: &str) -> bool {
-    !current.trim().is_empty() && previous != Some(current)
+// 相同文本也可以是一次新的复制。超时时不要把剪贴板原文重新写回。
+fn is_fresh_copy(before: u32, after: u32, current: &str) -> bool {
+    before != after && !current.trim().is_empty()
 }
 
-/// 把剪贴板还原成进来时的样子（尽力而为）。
+/// 仅尝试还原原有的纯文本。
+#[cfg(windows)]
 fn restore(clipboard: &mut arboard::Clipboard, previous: Option<String>) {
     if let Some(text) = previous {
         let _ = clipboard.set_text(text);
@@ -88,7 +295,7 @@ fn restore(clipboard: &mut arboard::Clipboard, previous: Option<String>) {
 
 /// 等 Alt / Shift / Win 松开。Ctrl 刻意不等 —— 复制和弦本来就需要它。
 #[cfg(windows)]
-fn wait_for_modifier_release(timeout: Duration) {
+fn wait_for_modifier_release(timeout: Duration) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
@@ -104,21 +311,21 @@ fn wait_for_modifier_release(timeout: Duration) {
             || held(VK_SHIFT.0 as i32)
             || held(VK_LWIN.0 as i32)
             || held(VK_RWIN.0 as i32);
-        if !busy || std::time::Instant::now() >= deadline {
-            return;
+        if !busy {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
 }
 
-#[cfg(not(windows))]
-fn wait_for_modifier_release(_timeout: Duration) {}
-
 #[cfg(windows)]
-fn send_copy() -> Result<(), String> {
+fn send_copy(method: CopyKey) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_C, VK_CONTROL,
+        VIRTUAL_KEY, VK_C, VK_CONTROL, VK_SHIFT, VK_INSERT, VK_F11, KEYEVENTF_EXTENDEDKEY,
     };
 
     fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -132,7 +339,7 @@ fn send_copy() -> Result<(), String> {
                         KEYEVENTF_KEYUP
                     } else {
                         KEYBD_EVENT_FLAGS(0)
-                    },
+                    } | if vk == VK_INSERT { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) },
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -140,27 +347,60 @@ fn send_copy() -> Result<(), String> {
         }
     }
 
-    let inputs = [
-        key(VK_CONTROL, false),
-        key(VK_C, false),
-        key(VK_C, true),
-        key(VK_CONTROL, true),
-    ];
+    let main = match method {
+        CopyKey::CtrlC => VK_C,
+        CopyKey::CtrlInsert => VK_INSERT,
+        CopyKey::CtrlShiftF11 => VK_F11,
+    };
+    let mut inputs = vec![key(VK_CONTROL, false)];
+    if method == CopyKey::CtrlShiftF11 {
+        inputs.push(key(VK_SHIFT, false));
+    }
+    inputs.extend([key(main, false), key(main, true)]);
+    if method == CopyKey::CtrlShiftF11 {
+        inputs.push(key(VK_SHIFT, true));
+    }
+    inputs.push(key(VK_CONTROL, true));
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
+    if sent != inputs.len() as u32 {
         return Err("模拟复制按键失败（目标窗口可能是管理员权限）".into());
     }
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn send_copy() -> Result<(), String> {
-    Err("当前平台暂不支持划词取词".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_read_preserves_lines_and_never_copies() {
+        let text = "  中文第一行\nEnglish 🌍\n ";
+        let actual = resolve_selection(Selection::Read(text.into()), "ConsoleWindowClass", || {
+            panic!("已有 UIA 选区，不应操作剪贴板")
+        });
+        assert_eq!(actual.unwrap(), text.trim());
+    }
+
+    #[test]
+    fn empty_and_password_controls_do_not_trigger_copy() {
+        for probe in [
+            Selection::Read(String::new()),
+            Selection::Read(" \n".into()),
+            Selection::Password,
+            Selection::Terminal,
+        ] {
+            assert!(resolve_selection(probe, "Edit", || panic!("禁止复制")).is_err());
+        }
+    }
+
+    #[test]
+    fn only_unsupported_non_terminal_controls_fall_back_to_copy() {
+        let actual = resolve_selection(Selection::Unsupported, "Editor", || Ok("复制结果".into()));
+        assert_eq!(actual.unwrap(), "复制结果");
+        for class in ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PuTTY"] {
+            assert!(resolve_selection(Selection::Unsupported, class, || panic!("禁止中断终端")).is_err());
+        }
+    }
 
     #[test]
     fn quick_action_timeouts_are_sane() {
@@ -170,18 +410,30 @@ mod tests {
     }
 
     #[test]
-    fn fresh_copy_requires_new_non_empty_content() {
-        // 有内容且与之前不同 → 复制成功。
-        assert!(is_fresh_copy(Some("旧内容"), "新选中的文字"));
-        // 之前剪贴板是空的 / 读不到 → 任何非空内容都算新。
-        assert!(is_fresh_copy(None, "选中文字"));
+    fn clipboard_requires_a_new_write_not_different_contents() {
+        assert!(is_fresh_copy(91, 92, "一样"));
+        assert!(!is_fresh_copy(91, 91, "旧文字"));
+        assert!(!is_fresh_copy(91, 92, "   "));
+    }
 
-        // 内容没变 → 复制没发生。
-        assert!(!is_fresh_copy(Some("一样"), "一样"));
-        // 空白不算复制到东西。
-        assert!(!is_fresh_copy(None, ""));
-        assert!(!is_fresh_copy(None, "   \n\t "));
-        // 从「有内容」变成「空白」也不是有效取词。
-        assert!(!is_fresh_copy(Some("旧内容"), "  "));
+    #[test]
+    fn terminal_shortcuts_do_not_interrupt_commands() {
+        assert_eq!(copy_key("Chrome_WidgetWin_1", "native-edit-context", false), Some(CopyKey::CtrlInsert));
+        assert_eq!(copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", true), Some(CopyKey::CtrlShiftF11));
+        assert_eq!(copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", false), None);
+        assert_eq!(copy_key("ConsoleWindowClass", "", false), None);
+        assert_eq!(copy_key("Edit", "", false), Some(CopyKey::CtrlC));
+    }
+}
+
+#[cfg(test)]
+mod chromium_fixture_tests {
+    use super::*;
+    #[test]
+    fn chromium_virtual_controls_need_copy_even_for_empty_ranges() {
+        for class in ["native-edit-context","xterm-helper-textarea","Chrome_WidgetWin_1"] {
+            let actual=resolve_selection(Selection::Read(String::new()),class,||Ok("FuyuFixture_67289".into()));
+            assert_eq!(actual.as_deref(),Ok("FuyuFixture_67289"),"empty TextPattern in {class}");
+        }
     }
 }
