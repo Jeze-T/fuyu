@@ -55,9 +55,8 @@ const LEAVE_MS = 200;
  * 退场动画的定时器句柄。
  *
  * 必须能取消：连点两下托盘图标（或快速按两次 Alt+Space）时，第一次的
- * 「隐藏」启动了 200ms 的退场定时器，第二次立刻又把窗口显示出来 ——
- * 那个**过期的**定时器随后照样调 `finish_hide`，而 Rust 侧的 `finish_hide`
- * 是无条件隐藏，于是刚亮出来的窗口又消失了。
+ * 「隐藏」启动了 200ms 的退场定时器。重新显示时取消旧定时器，
+ * 已发出的动画回执也只会结算 Rust 当前等待的那次隐藏。
  */
 let leaveTimer = 0;
 
@@ -123,13 +122,13 @@ async function boot() {
 
   onWindowShown(() => playEnter());
 
-  onWindowPrepareHide(() => {
+  onWindowPrepareHide((hideId) => {
     useUi.getState().setPhase("leaving");
     cancelLeave();
     leaveTimer = window.setTimeout(() => {
       leaveTimer = 0;
       // 告诉 Rust 侧「动画播完了」；迟到的兜底强制隐藏会被这一步取消。
-      void api.finishHide();
+      void api.finishHide(hideId);
       useUi.getState().setPhase("hidden");
     }, LEAVE_MS);
   });

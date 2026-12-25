@@ -45,9 +45,9 @@ export async function onWindowShown(handler: () => void): Promise<UnlistenFn> {
 }
 
 export async function onWindowPrepareHide(
-  handler: () => void,
+  handler: (hideId: number) => void,
 ): Promise<UnlistenFn> {
-  return listen(WINDOW_PREPARE_HIDE, () => handler(), { target: "main" });
+  return listen<number>(WINDOW_PREPARE_HIDE, ({ payload }) => handler(payload), { target: "main" });
 }
 
 export async function onShortcutError(

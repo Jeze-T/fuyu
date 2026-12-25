@@ -8,7 +8,9 @@ mod platform;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent,
+};
 
 use crate::errors::{AppError, AppResult};
 use crate::storage::config::ConfigStore;
@@ -28,6 +30,12 @@ struct Capture {
     id: String,
     trigger: Trigger,
     origin: Origin,
+}
+
+struct Translation {
+    id: String,
+    cancellation: tokio_util::sync::CancellationToken,
+    pinned: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -66,7 +74,7 @@ struct SelectionState {
     pending: Option<Capture>,
     current: Option<(String, Trigger)>,
     action: Option<(String, String, Origin)>,
-    translation: Option<tokio_util::sync::CancellationToken>,
+    translation: Option<Translation>,
     ready: bool,
 }
 
@@ -83,10 +91,22 @@ pub fn trigger(app: &AppHandle) {
     enqueue_capture(app, Trigger::Manual, origin);
 }
 
+pub fn keep_action_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let app = app.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                close(&app);
+            }
+        });
+    }
+}
+
 pub fn apply_setting(app: &AppHandle) -> AppResult<()> {
-    let selection = app.state::<Selection>();
     #[cfg(windows)]
     {
+        let selection = app.state::<Selection>();
         let mut listener = selection
             .listener
             .lock()
@@ -98,19 +118,7 @@ pub fn apply_setting(app: &AppHandle) -> AppResult<()> {
         }
     }
     if muted(app) {
-        let mut state = selection
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|capture| capture.trigger == Trigger::Automatic)
-        {
-            state.pending = None;
-        }
-        drop(state);
-        dismiss_toolbar(app);
+        dismiss_popup(app, true);
     }
     Ok(())
 }
@@ -273,38 +281,23 @@ fn show_toolbar(app: &AppHandle, (id, text, origin): &(String, String, Origin)) 
     }
 }
 
-pub fn dismiss_toolbar(app: &AppHandle) {
+fn dismiss_popup(app: &AppHandle, include_pinned: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let selection = handle.state::<Selection>();
-        let hide = {
-            let mut state = selection
+        let dismiss = {
+            let state = selection
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if state.translation.is_some() {
-                return;
-            }
-            if state
+            state
                 .current
                 .as_ref()
                 .is_some_and(|(_, trigger)| *trigger == Trigger::Automatic)
-            {
-                state.current = None;
-            }
-            if state
-                .pending
-                .as_ref()
-                .is_some_and(|capture| capture.trigger == Trigger::Automatic)
-            {
-                state.pending = None;
-            }
-            state.action.take().is_some()
+                && (include_pinned || !state.translation.as_ref().is_some_and(|card| card.pinned))
         };
-        if hide {
-            if let Some(window) = handle.get_webview_window(LABEL) {
-                let _ = window.hide();
-            }
+        if dismiss {
+            close(&handle);
         }
     });
 }
@@ -317,11 +310,12 @@ fn close(app: &AppHandle) {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.current = None;
+        state.pending = None;
         state.action = None;
         state.translation.take()
     };
-    if let Some(token) = translation {
-        token.cancel();
+    if let Some(card) = translation {
+        card.cancellation.cancel();
     }
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.hide();
@@ -332,7 +326,7 @@ pub fn allows_command(label: &str, command: &str) -> bool {
     label == LABEL
         && matches!(
             command,
-            "selection_ready" | "selection_dismiss" | "selection_action"
+            "selection_ready" | "selection_action" | "selection_pin_translation"
         )
 }
 
@@ -364,9 +358,23 @@ pub fn selection_ready(window: WebviewWindow) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn selection_dismiss(window: WebviewWindow) -> AppResult<()> {
+pub fn selection_pin_translation(
+    window: WebviewWindow,
+    request_id: String,
+    pinned: bool,
+) -> AppResult<()> {
     verify_window(&window)?;
-    close(window.app_handle());
+    let selection = window.app_handle().state::<Selection>();
+    let mut state = selection
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let card = state
+        .translation
+        .as_mut()
+        .filter(|card| card.id == request_id)
+        .ok_or_else(|| AppError::invalid("译文已关闭，请重新翻译"))?;
+    card.pinned = pinned;
     Ok(())
 }
 
@@ -414,13 +422,17 @@ pub fn selection_action(
             window
                 .emit_to(LABEL, "selection-translation", (&id, &request_id))
                 .map_err(|error| AppError::internal(format!("无法打开翻译卡片：{error}")))?;
-            show_at(&window, origin, true);
             let cancellation = tokio_util::sync::CancellationToken::new();
             selection
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .translation = Some(cancellation.clone());
+                .translation = Some(Translation {
+                id: request_id.clone(),
+                cancellation: cancellation.clone(),
+                pinned: false,
+            });
+            show_at(&window, origin, true);
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if !is_current(&app, &id) {
@@ -451,8 +463,35 @@ fn verify_window(window: &WebviewWindow) -> AppResult<()> {
 }
 
 fn show_at(window: &WebviewWindow, origin: Origin, translation: bool) {
-    #[cfg(windows)]
-    listener::show_at(window, origin, translation);
-    #[cfg(not(windows))]
-    let _ = (window, origin, translation);
+    let (width, height) = if translation {
+        (336.0, 220.0)
+    } else {
+        (224.0, 44.0)
+    };
+    let _ = window.set_size(LogicalSize::new(width, height));
+    if let Ok(Some(monitor)) = window.monitor_from_point(f64::from(origin.x), f64::from(origin.y)) {
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let right = (work.position.x + work.size.width as i32 - (width * scale).ceil() as i32)
+            .max(work.position.x);
+        let bottom = (work.position.y + work.size.height as i32 - (height * scale).ceil() as i32)
+            .max(work.position.y);
+        let x = (origin.x + 8).clamp(work.position.x, right);
+        let y = if origin.y + 14 > bottom {
+            origin.y - (height * scale).ceil() as i32 - 8
+        } else {
+            origin.y + 14
+        };
+        let _ = window.set_position(PhysicalPosition::new(x, y.clamp(work.position.y, bottom)));
+    }
+    let _ = window.set_focusable(translation);
+    if translation {
+        let _ = window.show();
+        let _ = window.set_focus();
+    } else {
+        #[cfg(windows)]
+        listener::show_preserving_foreground(window);
+        #[cfg(not(windows))]
+        let _ = window.show();
+    }
 }

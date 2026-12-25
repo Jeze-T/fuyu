@@ -352,6 +352,11 @@ textarea {
   color: var(--fg);
 }
 
+.titlebar .icon-button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .ghost-button {
   font-size: 12px;
   color: var(--fg-dim);

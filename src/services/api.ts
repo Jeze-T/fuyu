@@ -314,7 +314,8 @@ export const api = {
     invoke<{ inputTokens: number; outputTokens: number }>("token_totals"),
 
   selectionReady: () => invoke<void>("selection_ready"),
-  selectionDismiss: () => invoke<void>("selection_dismiss"),
+  selectionPinTranslation: (requestId: string, pinned: boolean) =>
+    invoke<void>("selection_pin_translation", { requestId, pinned }),
   selectionAction: (captureId: string, action: SelectionAction) =>
     invoke<void>("selection_action", { captureId, action }),
 
@@ -322,7 +323,7 @@ export const api = {
   showWindow: () => invoke<void>("show_window"),
   hideWindow: () => invoke<void>("hide_window"),
   hideWindowOnBlur: () => invoke<void>("hide_window_on_blur"),
-  finishHide: () => invoke<void>("finish_hide"),
+  finishHide: (hideId: number) => invoke<void>("finish_hide", { hideId }),
   toggleWindow: () => invoke<void>("toggle_window"),
   setWindowMode: (expanded: boolean) =>
     invoke<void>("set_window_mode", { expanded }),

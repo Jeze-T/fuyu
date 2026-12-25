@@ -823,7 +823,7 @@ function GeneralTab() {
           checked={config.hideOnBlur}
           onChange={(e) => void patch({ hideOnBlur: e.target.checked })}
         />
-        <span>失去焦点时自动隐藏</span>
+        <span>未置顶时，失去焦点自动隐藏</span>
       </label>
 
       <label className="field checkbox">

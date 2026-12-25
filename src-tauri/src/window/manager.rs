@@ -1,22 +1,31 @@
 //! 悬浮窗的显示 / 隐藏 / 尺寸切换 / 位置记忆。
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, Wry};
 
-use crate::commands::window::HIDE_PENDING;
 use crate::storage::config::{AppConfig, ConfigStore};
 
 /// 悬浮模式下的窗口尺寸：一条输入栏 + 几行回答。
 pub const FLOATING_WIDTH: f64 = 480.0;
-pub const FLOATING_HEIGHT: f64 = 268.0;
+pub const FLOATING_HEIGHT: f64 = 360.0;
 
 /// 等前端播完退场动画的上限。
 ///
 /// 超过这个时间就强制隐藏 —— 否则一旦渲染进程卡住或崩了，用户会得到一个
 /// **关不掉的窗口**，只能去任务管理器杀进程。
 const HIDE_GRACE_MS: u64 = 320;
+
+#[derive(Clone, Copy)]
+pub enum HideReason {
+    Explicit,
+    Blur,
+}
+
+static NEXT_HIDE_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_HIDE: Mutex<Option<(u64, HideReason)>> = Mutex::new(None);
 
 pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
     app.get_webview_window("main")
@@ -27,7 +36,9 @@ pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
 /// 动画完全由前端用 `transform` / `opacity` 驱动，后端**不**参与逐帧移动：
 /// 每一帧都调 `set_position` 会走系统窗口管理器，抖动且昂贵。
 pub fn show_and_focus(window: &WebviewWindow) {
-    HIDE_PENDING.store(false, Ordering::SeqCst);
+    *PENDING_HIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
     #[cfg(target_os = "windows")]
     force_rounded_corners(window);
 
@@ -54,7 +65,7 @@ pub fn toggle<M: Manager<Wry>>(app: &M) {
 
     if visible && focused {
         save_position(&window);
-        hide_with_animation(&window);
+        hide_with_animation(&window, HideReason::Explicit);
     } else {
         show_and_focus(&window);
     }
@@ -77,27 +88,54 @@ pub fn foreground_belongs_to_app() -> bool {
 }
 
 /// 交给前端播退场动画，并挂一个兜底定时器。
-pub fn hide_with_animation(window: &WebviewWindow) {
-    arm_hide_fallback(window);
-    let _ = window.emit_to(window.label(), "window-prepare-hide", true);
-}
-
-fn arm_hide_fallback(window: &WebviewWindow) {
-    HIDE_PENDING.store(true, Ordering::SeqCst);
-    let handle = window.app_handle().clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(HIDE_GRACE_MS));
-        // 前端如果已经调过 `finish_hide`，这个标志会被换回 false。
-        if !HIDE_PENDING.swap(false, Ordering::SeqCst) {
+pub fn hide_with_animation(window: &WebviewWindow, reason: HideReason) {
+    let id = NEXT_HIDE_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut pending = PENDING_HIDE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if matches!(reason, HideReason::Blur) && matches!(*pending, Some((_, HideReason::Explicit)))
+        {
             return;
         }
-        let inner = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            if let Some(win) = inner.get_webview_window("main") {
-                let _ = win.hide();
+        *pending = Some((id, reason));
+    }
+    let _ = window.emit_to(window.label(), "window-prepare-hide", id);
+    let app = window.app_handle().clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(HIDE_GRACE_MS));
+        let inner = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = main_window(&inner) {
+                finish_hide(&window, id);
             }
         });
     });
+}
+
+pub fn should_hide_on_blur(window: &WebviewWindow) -> bool {
+    !window.is_focused().unwrap_or(false)
+        && !foreground_belongs_to_app()
+        && window
+            .app_handle()
+            .state::<ConfigStore>()
+            .read(|cfg| cfg.hide_on_blur && !cfg.always_on_top)
+}
+
+pub fn finish_hide(window: &WebviewWindow, id: u64) {
+    let pending = PENDING_HIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take_if(|(pending_id, _)| *pending_id == id);
+    match pending {
+        Some((_, HideReason::Blur)) if !should_hide_on_blur(window) => {
+            let _ = window.emit_to(window.label(), "window-shown", true);
+        }
+        Some(_) => {
+            let _ = window.hide();
+        }
+        None => {}
+    }
 }
 
 pub fn apply_always_on_top(app: &tauri::AppHandle, enabled: bool) -> crate::errors::AppResult<()> {

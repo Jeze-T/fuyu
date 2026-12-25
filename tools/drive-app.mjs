@@ -410,6 +410,7 @@ const scenarios = {
   async personalStartup() {
     assert(await evalJs(`return !!document.querySelector(".app.floating") && !document.querySelector(".sidebar")`),
       "旧配置 expanded=true 时启动仍为悬浮且历史收起");
+    assert(await evalJs(`return Math.abs(innerHeight - 360) <= 1`), "启动主窗高 360 逻辑像素");
     const config = await ipc("get_config");
     assert(config.alwaysOnTop === false && config.maxConcurrentGenerations === 5,
       "旧配置缺省置顶关闭且默认并发额度为 5");

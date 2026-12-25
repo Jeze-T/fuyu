@@ -5,26 +5,27 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL,
+    GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
+    SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN,
 };
 
-use super::{dismiss_toolbar, enqueue_capture, Origin, Trigger, LABEL};
+use super::{dismiss_popup, enqueue_capture, Origin, Trigger, LABEL};
 use crate::errors::{AppError, AppResult};
 
 enum Input {
     Down(POINT),
     Up(POINT),
-    Dismiss,
+    OtherDown(POINT),
+    Escape,
 }
 
 thread_local! {
@@ -106,7 +107,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             match wparam.0 as u32 {
                 WM_LBUTTONDOWN => enqueue(Input::Down(info.pt)),
                 WM_LBUTTONUP => enqueue(Input::Up(info.pt)),
-                WM_RBUTTONDOWN | WM_MBUTTONDOWN => enqueue(Input::Dismiss),
+                WM_RBUTTONDOWN | WM_MBUTTONDOWN => enqueue(Input::OtherDown(info.pt)),
                 _ => {}
             }
         }
@@ -118,7 +119,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if info.vkCode == u32::from(VK_ESCAPE.0) {
-            enqueue(Input::Dismiss);
+            enqueue(Input::Escape);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -136,26 +137,36 @@ pub(super) fn foreground() -> Origin {
     }
 }
 
+pub(super) fn show_preserving_foreground(window: &WebviewWindow) {
+    let source = unsafe { GetForegroundWindow() };
+    if window.show().is_ok() && !source.0.is_null() {
+        let foreground = unsafe { GetForegroundWindow() };
+        // Tao may activate a shown window on Windows even if it cannot take focus on mouse click.
+        if source != foreground && window.hwnd().is_ok_and(|hwnd| hwnd == foreground) {
+            let _ = unsafe { SetForegroundWindow(source) };
+        }
+    }
+}
+
 fn dispatch(app: AppHandle, events: Receiver<Input>) {
     let mut down = None;
     let mut previous = None;
     for event in events {
         match event {
-            Input::Dismiss => {
+            Input::Escape => {
                 down = None;
                 previous = None;
-                dismiss_toolbar(&app);
+                dismiss_popup(&app, true);
+            }
+            Input::OtherDown(point) => {
+                down = None;
+                previous = None;
+                dismiss_if_outside(&app, root_at(point).0);
             }
             Input::Down(point) => {
                 let (window, owned) = root_at(point);
                 down = (!owned && window != 0).then_some((point, window));
-                let is_toolbar = app
-                    .get_webview_window(LABEL)
-                    .and_then(|window| window.hwnd().ok())
-                    .is_some_and(|hwnd| hwnd.0 as isize == window);
-                if !is_toolbar {
-                    dismiss_toolbar(&app);
-                }
+                dismiss_if_outside(&app, window);
             }
             Input::Up(point) => {
                 let Some((start, source)) = down.take() else {
@@ -196,6 +207,16 @@ fn dispatch(app: AppHandle, events: Receiver<Input>) {
     }
 }
 
+fn dismiss_if_outside(app: &AppHandle, clicked: isize) {
+    let in_popup = app
+        .get_webview_window(LABEL)
+        .and_then(|window| window.hwnd().ok())
+        .is_some_and(|hwnd| hwnd.0 as isize == clicked);
+    if !in_popup {
+        dismiss_popup(app, false);
+    }
+}
+
 fn root_at(point: POINT) -> (isize, bool) {
     unsafe {
         let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
@@ -209,37 +230,5 @@ fn near(a: POINT, b: POINT) -> bool {
     unsafe {
         a.x.abs_diff(b.x) < GetSystemMetrics(SM_CXDRAG).max(3) as u32
             && a.y.abs_diff(b.y) < GetSystemMetrics(SM_CYDRAG).max(3) as u32
-    }
-}
-
-pub(super) fn show_at(window: &WebviewWindow, origin: Origin, translation: bool) {
-    let (width, height) = if translation {
-        (336.0, 220.0)
-    } else {
-        (224.0, 44.0)
-    };
-    let _ = window.set_size(LogicalSize::new(width, height));
-    if let Ok(Some(monitor)) = window.monitor_from_point(f64::from(origin.x), f64::from(origin.y)) {
-        let work = monitor.work_area();
-        let scale = monitor.scale_factor();
-        let right = (work.position.x + work.size.width as i32 - (width * scale).ceil() as i32)
-            .max(work.position.x);
-        let bottom = (work.position.y + work.size.height as i32 - (height * scale).ceil() as i32)
-            .max(work.position.y);
-        let x = (origin.x + 8).clamp(work.position.x, right);
-        let y = if origin.y + 14 > bottom {
-            origin.y - (height * scale).ceil() as i32 - 8
-        } else {
-            origin.y + 14
-        };
-        let _ = window.set_position(PhysicalPosition::new(x, y.clamp(work.position.y, bottom)));
-    }
-    if translation {
-        let _ = window.show();
-        let _ = window.set_focus();
-    } else if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
     }
 }

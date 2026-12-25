@@ -51,6 +51,11 @@ nav {
   font-size: 18px;
 }
 
+.translation header button[aria-pressed="true"] {
+  color: light-dark(#315aaf, #c2d1ff);
+  background: light-dark(#e6edfc, #414764);
+}
+
 .translation-content {
   padding: 10px 12px;
   white-space: pre-wrap;

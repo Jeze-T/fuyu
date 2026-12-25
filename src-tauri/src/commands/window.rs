@@ -4,19 +4,11 @@
 //! 而是调这些命令。好处：权限面收敛到 `core:default`，位置记忆、动画兜底、
 //! 模式持久化这些逻辑都留在 Rust 侧，前端只管渲染。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tauri::{AppHandle, State};
 
 use crate::errors::{AppError, AppResult};
 use crate::storage::config::ConfigStore;
-use crate::window::{manager, shortcuts};
-
-/// 退场动画是否还在等前端回报。
-///
-/// 前端播完动画会调 `finish_hide` 把它换回 `false`；`manager` 里的兜底线程
-/// 若发现它还是 `true` 就强制隐藏。
-pub static HIDE_PENDING: AtomicBool = AtomicBool::new(false);
+use crate::window::{manager, manager::HideReason, shortcuts};
 
 #[tauri::command]
 pub fn show_window(app: AppHandle) {
@@ -29,27 +21,25 @@ pub fn show_window(app: AppHandle) {
 pub fn hide_window(app: AppHandle) {
     if let Some(window) = manager::main_window(&app) {
         manager::save_position(&window);
-        manager::hide_with_animation(&window);
+        manager::hide_with_animation(&window, HideReason::Explicit);
     }
 }
 
 #[tauri::command]
 pub fn hide_window_on_blur(app: AppHandle) {
     if let Some(window) = manager::main_window(&app) {
-        if !window.is_focused().unwrap_or(false) && !manager::foreground_belongs_to_app() {
+        if manager::should_hide_on_blur(&window) {
             manager::save_position(&window);
-            manager::hide_with_animation(&window);
+            manager::hide_with_animation(&window, HideReason::Blur);
         }
     }
 }
 
 /// 前端退场动画播完后调用，取消兜底强制隐藏。
 #[tauri::command]
-pub fn finish_hide(app: AppHandle) {
-    if HIDE_PENDING.swap(false, Ordering::SeqCst) {
-        if let Some(window) = manager::main_window(&app) {
-            let _ = window.hide();
-        }
+pub fn finish_hide(app: AppHandle, hide_id: u64) {
+    if let Some(window) = manager::main_window(&app) {
+        manager::finish_hide(&window, hide_id);
     }
 }
 

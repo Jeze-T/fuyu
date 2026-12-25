@@ -10,7 +10,7 @@ import "./styles/selection.css";
 
 type Card =
   | { mode: "actions"; captureId: string }
-  | { mode: "translation"; requestId: string; text: string; status: string };
+  | { mode: "translation"; requestId: string; text: string; status: string; pinned: boolean };
 
 function SelectionWindow() {
   const [card, setCard] = useState<Card | null>(null);
@@ -40,7 +40,7 @@ function SelectionWindow() {
       }, { target: "selection" }),
       listen<[string, string]>("selection-translation", ({ payload }) => {
         currentCapture.current = payload[0];
-        setCard({ mode: "translation", requestId: payload[1], text: "", status: "等待翻译…" });
+        setCard({ mode: "translation", requestId: payload[1], text: "", status: "等待翻译…", pinned: false });
       }, { target: "selection" }),
       listen<[string, AppError]>("selection-translation-error", ({ payload }) => {
         setCard((current) => current?.mode === "translation" && current.requestId === payload[0]
@@ -49,15 +49,10 @@ function SelectionWindow() {
       }, { target: "selection" }),
     ]);
     void listeners.then(() => api.selectionReady()).catch((error) => {
-      setCard({ mode: "translation", requestId: "", text: "", status: describeError(error) });
+      setCard({ mode: "translation", requestId: "", text: "", status: describeError(error), pinned: false });
     });
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void api.selectionDismiss();
-    };
-    window.addEventListener("keydown", onKey);
     return () => {
       unsubscribe();
-      window.removeEventListener("keydown", onKey);
       void listeners.then((items) => items.forEach((remove) => remove())).catch(() => undefined);
     };
   }, []);
@@ -80,9 +75,28 @@ function SelectionWindow() {
 
   if (!card) return null;
   if (card.mode === "translation") {
+    const pinLabel = card.pinned ? "取消固定译文" : "固定译文";
+    const togglePin = async () => {
+      const pinned = !card.pinned;
+      try {
+        await api.selectionPinTranslation(card.requestId, pinned);
+        setCard((current) => current?.mode === "translation" && current.requestId === card.requestId
+          ? { ...current, pinned }
+          : current);
+      } catch (error) {
+        setCard((current) => current?.mode === "translation" && current.requestId === card.requestId
+          ? { ...current, status: describeError(error) }
+          : current);
+      }
+    };
     return (
       <main className="translation">
-        <header><strong>翻译</strong><button type="button" title="关闭翻译" onClick={() => void api.selectionDismiss()}>×</button></header>
+        <header>
+          <strong>翻译</strong>
+          {card.requestId ? (
+            <button type="button" title={pinLabel} aria-label={pinLabel} aria-pressed={card.pinned} onClick={() => void togglePin()}>↑</button>
+          ) : null}
+        </header>
         <div className="translation-content" aria-live="polite">
           {card.text}
           {card.status ? <p role="status">{card.status}</p> : null}

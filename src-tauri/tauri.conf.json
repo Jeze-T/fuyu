@@ -15,7 +15,7 @@
         "label": "main",
         "title": "浮语 · 桌面 AI 助手",
         "width": 480,
-        "height": 268,
+        "height": 360,
         "minWidth": 420,
         "minHeight": 180,
         "resizable": true,
@@ -35,10 +35,13 @@
         "height": 44,
         "resizable": false,
         "decorations": false,
+        "minimizable": false,
+        "maximizable": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
         "focus": false,
+        "focusable": false,
         "shadow": false
       }
     ],

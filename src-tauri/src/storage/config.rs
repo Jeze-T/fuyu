@@ -292,7 +292,7 @@ pub struct AppConfig {
     pub remember_window_position: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
-    /// 完整模式的窗口尺寸（悬浮模式固定为顶部 560×268）。
+    /// 完整模式的窗口尺寸。悬浮模式使用独立的默认尺寸。
     pub expanded_width: u32,
     pub expanded_height: u32,
     /// 上次退出时是悬浮模式还是完整模式。

@@ -123,8 +123,8 @@ pub fn run() {
         commands::window::set_quick_action_shortcut,
         commands::window::reapply_shortcuts,
         window::selection::selection_ready,
-        window::selection::selection_dismiss,
         window::selection::selection_action,
+        window::selection::selection_pin_translation,
     ];
     tauri::Builder::default()
         // 第二次启动 → 唤起已有窗口，而不是起第二个进程。
@@ -210,6 +210,7 @@ pub fn run() {
             app.manage(db);
 
             // ---- 托盘与全局快捷键
+            window::selection::keep_action_window(app.handle());
             window::tray::create(app)?;
             window::shortcuts::register(app)?;
             if let Err(error) = window::selection::apply_setting(app.handle()) {
