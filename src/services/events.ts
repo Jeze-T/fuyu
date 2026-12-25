@@ -16,8 +16,6 @@ export const CHAT_EVENT = "chat-event";
 export const WINDOW_SHOWN = "window-shown";
 export const WINDOW_PREPARE_HIDE = "window-prepare-hide";
 export const SHORTCUT_ERROR = "shortcut-error";
-export const QUICK_ACTION = "quick-action";
-export const QUICK_ACTION_ERROR = "quick-action-error";
 
 /** 终态之后隔多久才忘掉这条请求（见 `ChatEventGate` 的注释）。 */
 const FORGET_TERMINAL_AFTER_MS = 5000;
@@ -28,11 +26,11 @@ const chatHandlers = new Set<ChatHandler>();
 /** 唯一的去重闸门实例。 */
 const gate = new ChatEventGate(FORGET_TERMINAL_AFTER_MS);
 
-export async function startEventBridge(): Promise<UnlistenFn> {
+export async function startEventBridge(target = "main"): Promise<UnlistenFn> {
   return listen<SequencedChatEvent>(CHAT_EVENT, ({ payload }) => {
     if (!gate.accept(payload)) return;
     chatHandlers.forEach((handler) => handler(payload));
-  });
+  }, { target });
 }
 
 export function onChatEvent(handler: ChatHandler): () => void {
@@ -43,31 +41,17 @@ export function onChatEvent(handler: ChatHandler): () => void {
 }
 
 export async function onWindowShown(handler: () => void): Promise<UnlistenFn> {
-  return listen(WINDOW_SHOWN, () => handler());
+  return listen(WINDOW_SHOWN, () => handler(), { target: "main" });
 }
 
 export async function onWindowPrepareHide(
   handler: () => void,
 ): Promise<UnlistenFn> {
-  return listen(WINDOW_PREPARE_HIDE, () => handler());
+  return listen(WINDOW_PREPARE_HIDE, () => handler(), { target: "main" });
 }
 
 export async function onShortcutError(
   handler: (messages: string[]) => void,
 ): Promise<UnlistenFn> {
   return listen<string[]>(SHORTCUT_ERROR, ({ payload }) => handler(payload));
-}
-
-/** 划词取词成功：拿到选中文本。 */
-export async function onQuickAction(
-  handler: (text: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(QUICK_ACTION, ({ payload }) => handler(payload));
-}
-
-/** 划词取词失败（没选中 / UAC 窗口等）。 */
-export async function onQuickActionError(
-  handler: (message: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(QUICK_ACTION_ERROR, ({ payload }) => handler(payload));
 }

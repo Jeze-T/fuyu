@@ -14,17 +14,30 @@
       {
         "label": "main",
         "title": "浮语 · 桌面 AI 助手",
-        "width": 560,
+        "width": 480,
         "height": 268,
         "minWidth": 420,
         "minHeight": 180,
         "resizable": true,
         "decorations": false,
         "transparent": true,
-        "alwaysOnTop": true,
+        "alwaysOnTop": false,
         "skipTaskbar": true,
         "visible": false,
         "center": true,
+        "focus": false,
+        "shadow": false
+      },
+      {
+        "label": "selection",
+        "title": "浮语 · 划词",
+        "width": 224,
+        "height": 44,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
         "focus": false,
         "shadow": false
       }
@@ -35,7 +48,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -53,7 +68,10 @@
       "nsis": {
         "installMode": "currentUser",
         "displayLanguageSelector": false,
-        "languages": ["SimpChinese", "English"]
+        "languages": [
+          "SimpChinese",
+          "English"
+        ]
       }
     }
   }

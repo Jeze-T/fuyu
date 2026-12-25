@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
 import { api } from "../services/api";
-import { CONVERSATION_LIMIT_MAX, useChat } from "../stores/chat";
+import { useChat } from "../stores/chat";
 import type { MessageHit } from "../types";
+import { groupConversations } from "../lib/conversation-groups";
+import { useUi } from "../stores/ui";
 
 /** 命中项的日期：只给「月-日 时:分」，列表里不需要年份和秒。 */
 function formatHitTime(ms: number): string {
@@ -20,13 +22,15 @@ export function Sidebar() {
   const togglePinned = useChat((s) => s.togglePinned);
   const rename = useChat((s) => s.renameConversation);
   const newConversation = useChat((s) => s.newConversation);
-  const conversationLimit = useChat((s) => s.conversationLimit);
+  const hasMore = useChat((s) => s.hasMoreConversations);
+  const loading = useChat((s) => s.loadingConversations);
+  const hideSidebar = useUi((s) => s.hideSidebar);
+  const expanded = useUi((s) => s.expanded);
   const loadMore = useChat((s) => s.loadMoreConversations);
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MessageHit[]>([]);
   const [searching, setSearching] = useState(false);
-  const setHighlight = useChat((s) => s.setHighlight);
   /** 搜索请求序号：用来丢弃过期响应。 */
   const searchSeq = useRef(0);
 
@@ -37,6 +41,7 @@ export function Sidebar() {
   // 把旧结果盖在新结果上（还会提前把「搜索中」关掉）。用一个自增的请求序号
   // 把不属于当前查询的结果丢掉。
   useEffect(() => {
+    const seq = ++searchSeq.current;
     const q = query.trim();
     if (q.length === 0) {
       setHits([]);
@@ -47,7 +52,6 @@ export function Sidebar() {
     }
 
     setSearching(true);
-    const seq = ++searchSeq.current;
     const timer = window.setTimeout(async () => {
       try {
         const found = await api.searchMessages(q, 30);
@@ -59,7 +63,7 @@ export function Sidebar() {
         if (seq === searchSeq.current) setSearching(false);
       }
     }, 220);
-    return () => window.clearTimeout(timer);
+    return () => { searchSeq.current += 1; window.clearTimeout(timer); };
   }, [query]);
 
   const onRename = async (id: string, current: string) => {
@@ -93,13 +97,9 @@ export function Sidebar() {
                 key={hit.messageId}
                 className="hit-item"
                 onClick={() => {
-                  // 先加载目标会话，再让它滚到并高亮命中的那一条 ——
-                  // 只切会话的话用户落在最底部，根本不知道命中的是哪句。
-                  void (async () => {
-                    await select(hit.conversationId);
-                    setHighlight(hit.messageId);
-                    setQuery("");
-                  })();
+                  void select(hit.conversationId, hit.messageId);
+                  if (!expanded) hideSidebar();
+                  setQuery("");
                 }}
               >
                 <div className="hit-title">{hit.conversationTitle}</div>
@@ -115,7 +115,7 @@ export function Sidebar() {
         <>
           <button
             className="sidebar-new"
-            onClick={() => void newConversation()}
+            onClick={() => { void newConversation(); if (!expanded) hideSidebar(); }}
           >
             + 新对话
           </button>
@@ -123,14 +123,15 @@ export function Sidebar() {
             {conversations.length === 0 ? (
               <div className="sidebar-hint">还没有历史会话</div>
             ) : null}
-            {conversations.map((conv) => (
+            {groupConversations(conversations).map(({ name, items }) => {
+              const rows = items.map((conv) => (
               <div
                 key={conv.id}
                 className={`conv-item ${conv.id === activeId ? "active" : ""}`}
               >
                 <button
                   className="conv-main"
-                  onClick={() => void select(conv.id)}
+                  onClick={() => { void select(conv.id); if (!expanded) hideSidebar(); }}
                   title={conv.title}
                 >
                   <span className="conv-title">
@@ -166,23 +167,20 @@ export function Sidebar() {
                   </button>
                 </div>
               </div>
-            ))}
-
-            {/* 一次只拉 conversationLimit 条。以前固定 200 条且没有任何入口，
-                第 201 个会话就永远够不着了。 */}
-            {conversations.length >= conversationLimit ? (
-              conversationLimit < CONVERSATION_LIMIT_MAX ? (
-                <button
-                  className="sidebar-more"
-                  onClick={() => void loadMore()}
-                >
-                  加载更多（已显示 {conversations.length} 个）
-                </button>
+              ));
+              return name === "更早" ? (
+                <details className="sidebar-group-older" key={name}>
+                  <summary className="sidebar-group">{name}（{items.length}）</summary>
+                  {rows}
+                </details>
               ) : (
-                <div className="sidebar-hint">
-                  只显示最近 {CONVERSATION_LIMIT_MAX} 个会话 —— 更早的请用上面的搜索
-                </div>
-              )
+                <Fragment key={name}><div className="sidebar-group">{name}</div>{rows}</Fragment>
+              );
+            })}
+            {hasMore ? (
+              <button className="sidebar-more" disabled={loading} onClick={() => void loadMore()}>
+                加载更多（已显示 {conversations.length} 个）
+              </button>
             ) : null}
           </div>
         </>

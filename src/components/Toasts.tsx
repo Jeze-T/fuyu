@@ -21,6 +21,7 @@ import { useUi } from "../stores/ui";
  * 放在窗口顶部：悬浮窗里底部被输入框占着。
  */
 export function Toasts() {
+  const captureError = useUi((s) => s.captureError);
   const chatError = useChat((s) => s.error);
   const clearChatError = useChat((s) => s.clearError);
   const configError = useConfig((s) => s.error);
@@ -45,7 +46,7 @@ export function Toasts() {
 
   // 提示条会占掉本来就紧张的窗口高度。
   const shown = items.slice(0, MAX_VISIBLE_TOASTS);
-  if (shown.length === 0) return null;
+  if (shown.length === 0 && !captureError) return null;
 
   const dismiss = (key: string) => {
     if (key === "chat") clearChatError();
@@ -60,6 +61,7 @@ export function Toasts() {
 
   return (
     <div className="toast-stack" role="status" aria-live="polite">
+      {captureError ? <div className="toast" role="status">{captureError}</div> : null}
       {shown.map((item) => (
         <div className="toast" key={item.key}>
           <span className="toast-text">{item.text}</span>

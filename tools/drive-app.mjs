@@ -32,11 +32,29 @@ const EXE = args.exe ?? resolve("src-tauri/target/release/fuyu.exe");
 // 见到就明确报错，别让它悄悄通过。
 const STALE = resolve("src-tauri/target/release/floatai.exe");
 const KEEP = Boolean(args.keep);
-const ONLY = args.scenario ? String(args.scenario) : null;
+const ONLY = args.scenario ? String(args.scenario).split(",") : null;
+const ACCEPTANCE_ID = "com.floatai.personal.acceptance";
+const DATA_ROOT = join(homedir(), "AppData", "Roaming", args.acceptance ? ACCEPTANCE_ID : "com.floatai.desktop");
+const MOCK = `http://127.0.0.1:${args.mockPort ?? 18791}/acceptance`;
+async function ipc(command, payload = {}) {
+  return evalJs(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(payload)});`);
+}
+async function mockState() {
+  return (await fetch(`${MOCK}/requests`)).json();
+}
+async function eventually(check, label, timeout = 10_000) {
+  const until = Date.now() + timeout;
+  do {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < until);
+  throw new Error(`等待超时：${label}`);
+}
 
 // ---------------------------------------------------------------- CDP 客户端
 
 let socket = null;
+let desktopChild = null;
 let nextId = 1;
 const pending = new Map();
 
@@ -216,7 +234,11 @@ async function expandWindow() {
     if (expand) expand.click();
     return true;
   `);
-  await new Promise((r) => setTimeout(r, 500));
+  await waitFor(`document.querySelector(".app.expanded")`, "展开窗口");
+  await evalJs(`
+    document.querySelector('.icon-button[title="显示历史"]')?.click();
+    return true;
+  `);
 }
 
 /**
@@ -238,7 +260,7 @@ function countMessages() {
 }
 
 function dbPath() {
-  return join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "floatai.db");
+  return join(DATA_ROOT, "floatai.db");
 }
 
 /** 读数据库里的会话数与消息数（用来确认测试没有留下垃圾数据）。 */
@@ -364,7 +386,201 @@ function lastAssistantImages() {
   return row ? String(row.images_json ?? "") : "";
 }
 
+async function captureNativeReferences() {
+  const fixture = spawn("powershell.exe", [
+    "-NoProfile", "-Sta", "-ExecutionPolicy", "Bypass", "-File", resolve("tools/selection-fixture.ps1"),
+  ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let fixtureError = "";
+  fixture.stderr.on("data", (data) => { fixtureError += data.toString(); });
+  try {
+    await waitFor(`document.querySelectorAll(".selection-reference").length === 2`,
+      "系统取词热键从真实窗口读取两次相同选区", 12000);
+  } catch (error) {
+    const diagnostic = await ipc("diagnostics");
+    console.log("  取词诊断：" + JSON.stringify(diagnostic.logs.filter((entry) => entry.source === "selection")));
+    console.log("  已接收引用：" + await evalJs(`return document.querySelectorAll(".selection-reference").length;`));
+    if (fixtureError) console.log(fixtureError.trim());
+    throw error;
+  } finally {
+    if (fixture.exitCode === null) fixture.kill();
+  }
+}
+
 const scenarios = {
+  async personalStartup() {
+    assert(await evalJs(`return !!document.querySelector(".app.floating") && !document.querySelector(".sidebar")`),
+      "旧配置 expanded=true 时启动仍为悬浮且历史收起");
+    const config = await ipc("get_config");
+    assert(config.alwaysOnTop === false && config.maxConcurrentGenerations === 5,
+      "旧配置缺省置顶关闭且默认并发额度为 5");
+    assert(config.roles.length === 1 && config.roles[0].id === "builtin-translator",
+      "仅恢复旧配置缺失的保留角色");
+    assert(config.skills.length === 2 && config.skills.some((skill) => skill.id === "builtin-explain"),
+      "仅恢复旧配置缺失的保留技能");
+    const refused = await ipc("update_settings", { patch: { skills: [] } }).then(() => false, () => true);
+    assert(refused, "真实 IPC 拒绝删除保留技能");
+    await ipc("update_settings", { patch: { alwaysOnTop: true } });
+    assert((await ipc("get_config")).alwaysOnTop, "成功保存并回读置顶");
+    await ipc("update_settings", { patch: { alwaysOnTop: false } });
+  },
+
+  async personalNativeSelection() {
+    const before = (await mockState()).observed.length;
+    await captureNativeReferences();
+    const selected = await evalJs(`return [...document.querySelectorAll(".selection-reference summary")].map((el) => el.textContent)`);
+    assert(selected.every((text) => text === "Selection fixture 中文"), "实际读取选中的中英文，保留两个引用");
+    assert((await mockState()).observed.length === before, "划词未触发模型调用");
+    await evalJs(`document.querySelectorAll(".selection-reference button").forEach((button) => button.click()); return true;`);
+  },
+
+  async personalDrafts() {
+    const select = async (title) => {
+      await expandWindow();
+      await waitFor(`[...document.querySelectorAll(".conv-main")].some((row) => row.title === ${JSON.stringify(title)})`, `历史可选 ${title}`);
+      await evalJs(`[...document.querySelectorAll(".conv-main")].find((row) => row.title === ${JSON.stringify(title)}).click(); return true;`);
+      await waitFor(`[...document.querySelectorAll(".from-user")].some((row) => row.innerText.includes(${JSON.stringify(title)}))`, `会话历史 ${title}`);
+    };
+    for (const title of ["验收草稿 A", "验收草稿 B"]) {
+      await expandWindow();
+      await evalJs(`
+        document.querySelector(".sidebar-new").click();
+        return true;
+      `);
+      await waitFor(`!document.querySelector(".from-user")`, "创建空会话");
+      await evalJs(`
+        window.__dsh.setValue(document.querySelector(".composer textarea"), ${JSON.stringify(title)});
+        document.querySelector(".send-button").click();
+        return true;
+      `);
+      await waitFor(`[...document.querySelectorAll(".from-ai")].some((row) => row.innerText.includes(${JSON.stringify(title)}) && !document.querySelector(".send-button.stop"))`, `建立会话 ${title}`);
+    }
+    await select("验收草稿 A");
+    await evalJs(`
+      const editor = document.querySelector(".composer textarea");
+      window.__dsh.setValue(editor, "A 尚未发送的话");
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const image = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const clipboard = new DataTransfer();
+      clipboard.items.add(new File([image], "fixture.png", { type: "image/png" }));
+      editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }));
+      return true;
+    `);
+    await waitFor(`document.querySelector(".composer .attachment img")`, "A 的截图进入草稿");
+    const before = (await mockState()).observed.length;
+    await captureNativeReferences();
+    assert((await mockState()).observed.length === before, "A 添加引用不发模型请求");
+    await select("验收草稿 B");
+    assert(await evalJs(`return !document.querySelector(".composer .attachment img") && !document.querySelector(".composer textarea").value;`),
+      "B 没有带入 A 的文本和图片");
+    assert(await evalJs(`return document.querySelectorAll(".selection-reference").length === 2;`), "待发送引用随当前会话移动");
+    const target = (await ipc("list_conversations", { limit: 10 })).find(({ title }) => title === "验收草稿 B");
+    if (!target) throw new Error("找不到 B 的持久会话");
+    await evalJs(`
+      const model = document.querySelector('select[aria-label="模型"]');
+      model.value = "mock-model-mini";
+      model.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    `);
+    await eventually(async () => (await ipc("get_conversation_metadata", { id: target.id })).modelKey === "mock-model-mini",
+      "B 的模型选择已落库");
+    await waitFor(`document.querySelector('select[aria-label="模型"]').value === "mock-model-mini"`, "B 采用新模型");
+    await evalJs(`
+      window.__dsh.setValue(document.querySelector(".composer textarea"), "B 的追问");
+      document.querySelector(".send-button").click();
+      return true;
+    `);
+    await eventually(async () => (await mockState()).observed.some(({ text }) => text?.includes("B 的追问")), "B 发出真实模型请求");
+    const sent = (await mockState()).observed.find(({ text }) => text?.includes("B 的追问"));
+    assert(sent.model === "mock-model-mini" && sent.text.includes("Selection fixture 中文") && !sent.text.includes("A 尚未发送的话"),
+      "B 的请求包含引用和自己的问题，并使用会话模型");
+    await select("验收草稿 A");
+    assert(await evalJs(`return document.querySelector(".composer textarea").value === "A 尚未发送的话" &&
+      !!document.querySelector(".composer .attachment img") && !document.querySelector(".selection-reference");`),
+      "回到 A 时原正文和截图仍在，已受理引用已清理");
+    await evalJs(`
+      document.querySelector(".composer .attachment button")?.click();
+      window.__dsh.setValue(document.querySelector(".composer textarea"), "");
+      document.querySelector(".sidebar-new").click();
+      return true;
+    `);
+  },
+
+  async personalQueue() {
+    const suffix = crypto.randomUUID();
+    const input = (index) => ({
+      mode: "send", requestId: `queue-${suffix}-${index}`,
+      newConversationId: `queue-conv-${suffix}-${index}`,
+      providerId: "acceptance-mock", modelKey: "mock-model",
+      content: `acceptance-hold-${index}-${suffix}`,
+    });
+    const inputs = Array.from({ length: 7 }, (_, index) => input(index));
+    try {
+      for (const request of inputs) await ipc("chat_submit", { request });
+      await eventually(async () => (await mockState()).waiting.filter((value) => value.endsWith(suffix)).length === 5,
+        "5 个真实 HTTP 请求开始");
+      const status = (request) => ipc("chat_task_state", { requestId: request.requestId });
+      assert(await status(inputs[5]) === "queued" && await status(inputs[6]) === "queued", "满额的两个任务等待");
+      await ipc("chat_cancel", { requestId: inputs[5].requestId });
+      await eventually(async () => (await status(inputs[5])) === null, "排队任务取消结算");
+      await ipc("update_settings", { patch: { maxConcurrentGenerations: 4 } });
+      assert(await status(inputs[6]) === "queued", "降低额度保留运行任务和等待顺序");
+      await ipc("update_settings", { patch: { maxConcurrentGenerations: 6 } });
+      await eventually(async () => (await mockState()).waiting.includes(inputs[6].content), "提高额度唤醒下一条");
+      const replay = await ipc("chat_submit", { request: inputs[0] });
+      const receipt = await ipc("chat_admission", { requestId: inputs[0].requestId });
+      assert(receipt.assistantMessageId === replay.assistantMessageId, "IPC 重放复用原助手记录");
+      assert(!(await mockState()).observed.some((item) => item.text === inputs[5].content), "等待中的取消没有发模型请求");
+    } finally {
+      await fetch(`${MOCK}/release`, { method: "POST" });
+      await eventually(async () => (
+        await Promise.all(inputs.map((item) => ipc("chat_task_state", { requestId: item.requestId })))
+      ).every((status) => status === null), "并发任务全部结算");
+      await ipc("update_settings", { patch: { maxConcurrentGenerations: 5 } });
+    }
+  },
+
+  async personalHistory() {
+    const historyId = `long-${crypto.randomUUID()}`;
+    const conversation = {
+      id: historyId, title: "长历史验收", providerId: "acceptance-mock", modelKey: "mock-model",
+      createdAt: 100, updatedAt: Date.now(),
+      messages: Array.from({ length: 204 }, (_, i) => ({
+        id: `${historyId}-${i}`, role: i % 2 === 0 ? "user" : "assistant",
+        content: (i === 0 ? "最早验收锚点 " : "") + "测试内容".repeat(60), createdAt: i + 100,
+      })),
+    };
+    const rows = Array.from({ length: 1010 }, (_, i) => ({
+      id: `${historyId}-conv-${i}`, title: `历史验收 ${i}`,
+      providerId: "acceptance-mock", modelKey: "mock-model", createdAt: i + 1, updatedAt: i + 1,
+    }));
+    await ipc("import_history", { json: JSON.stringify({ app: "fuyu", version: 1, exportedAt: 0, conversations: [conversation, ...rows] }) });
+    let after = null;
+    const ids = new Set();
+    for (;;) {
+      const page = await ipc("list_conversations", { limit: 150, after });
+      for (const item of page) ids.add(item.id);
+      if (page.length < 150) break;
+      after = page.at(-1);
+    }
+    assert(rows.every((row) => ids.has(row.id)), "真实 IPC 分页遍历 1010 个历史会话");
+    const detail = await ipc("get_conversation", { id: historyId, anchor: conversation.messages[0].id });
+    assert(detail.messages[0]?.id === conversation.messages[0].id, "按消息 ID 装载早期搜索命中");
+    const requestId = `${historyId}-next`;
+    await ipc("chat_submit", { request: {
+      requestId, conversationId: historyId, mode: "send", providerId: "acceptance-mock",
+      modelKey: "mock-model", content: "超过两百条消息后的完整新问题",
+    } });
+    await eventually(async () => (await ipc("chat_task_state", { requestId })) === null, "长历史问答结算", 45_000);
+    const latest = await ipc("get_conversation", { id: historyId });
+    assert(latest.conversation.messageCount === 206, "长会话完整保存原历史和新问答");
+    assert(latest.messages.at(-1).status === "ok" && latest.messages.at(-1).content.includes("mock 回复"),
+      "长会话实际得到模型回复");
+    assert(latest.conversation.summaryMessageCount > 0, "达到预算阈值后生成并提交摘要");
+    const actual = (await mockState()).observed.find((item) => item.text === "超过两百条消息后的完整新问题");
+    assert(actual?.messages < 204, "真实模型请求使用摘要和近期消息");
+  },
+
   /**
    * 编写区的那几个控件是不是真的接上了状态。
    *
@@ -594,6 +810,7 @@ const scenarios = {
     assert(after.messages >= before.messages + 2, "一问一答都落库了");
 
     await cleanupNewConversations(before.conversations);
+    assert(dbCounts().conversations === before.conversations, "通过历史界面删除本轮会话");
   },
   /**
    * 模型真的调用一个 MCP 工具（MCP 最后一段没验过的路）。
@@ -650,60 +867,28 @@ const scenarios = {
     await new Promise((r) => setTimeout(r, 200));
     await evalJs(`window.__dsh.clickText("button", "发送"); return true;`);
 
-    // 等最终回复（mock 在第二轮会回普通文本）。
-    // 等不到也不直接失败：先把界面上的真实内容与提示打出来 —— 否则
-    // "超时"这两个字什么信息都不给，只能靠猜。
-    let replied = true;
-    try {
-      await waitFor(`document.body.innerText.includes("【mock 回复】")`, "最终回复出现", 45000);
-    } catch {
-      replied = false;
-      const dump = await evalJs(`
-        const notices = Array.from(document.querySelectorAll(".notice, .toast, .error"))
-          .map((el) => el.innerText.trim()).filter(Boolean).join(" | ");
-        const bubbles = Array.from(document.querySelectorAll('[class*="message"], [class*="bubble"]'))
-          .map((el) => el.innerText.replace(/\\n+/g, " ")).slice(-4).join("  ///  ");
-        return { notices, bubbles };
+    await waitFor(`document.querySelector(".approval-card .approval-allow")`, "本轮出现 MCP 调用审批", 24000);
+    await evalJs(`document.querySelector(".approval-card .approval-allow").click(); return true;`);
+    // MCP results are local data, so the next provider round can need a separate approval.
+    await eventually(async () => {
+      return evalJs(`
+        const card = document.querySelector(".approval-card");
+        if (card && card.innerText.includes("本地数据")) {
+          card.querySelector(".approval-allow")?.click();
+          return false;
+        }
+        return [...document.querySelectorAll(".from-ai .markdown, .from-ai .bubble")]
+          .some((node) => node.innerText.includes("【mock 回复】收到「@tool")) &&
+          !document.querySelector(".send-button.stop");
       `);
-      console.log(`  界面提示：${dump.notices || "(无)"}`);
-      console.log(`  最后几条消息：${dump.bubbles.slice(0, 400)}`);
+    }, "本轮工具执行和模型终态", 45000);
+    assert(dbCounts().messages === before.messages + 2, "MCP 问答终态写入同一轮");
+    if (args.acceptance) {
+      const result = (await mockState()).observed.find((item) => item.toolResults?.some(
+        (text) => text.includes("回声：来自 mock 的回声"),
+      ));
+      assert(result?.text === "@tool 请调用那个 MCP 工具", "真实模型第二轮收到经过审批的 MCP 回声");
     }
-
-    const shown = await evalJs(`
-      const bubbles = Array.from(document.querySelectorAll('[class*="message"], [class*="bubble"]'));
-      return bubbles.map((el) => el.innerText.replace(/\\n+/g, " ")).join("  ///  ").slice(0, 500);
-    `);
-    console.log(`  界面上出现的内容：${shown.slice(0, 300)}`);
-
-    const after = dbCounts();
-    console.log(`  数据库：消息 ${before.messages} → ${after.messages}`);
-    assert(after.messages > before.messages, "这一轮有新的消息落库");
-    // 工具执行过的证据：界面上应当能看到 MCP 回声里的那句话
-    // ⚠️ 未完成：这条闭环**还没验通**。
-    //
-    // 已知缺的两步（都还没接对）：
-    //   ① MCP 工具要先扫描才会进模型工具清单（界面原话：扫描过一次才生效）；
-    //   ② 编写区的「工具开关」默认是**关**的，关着时请求里根本没有 tools。
-    // 我这一轮把 ① 补上了、② 没接对（脚本报错没插进去），所以模型仍然收不到工具，
-    // mock 回的是普通文本。
-    //
-    // 更要紧的是：我第一版这里写的是 `shown.includes("工具")` —— 它会匹配到用户消息里的
-    // 字面文字，于是"根本没调用工具"也会显示通过。**那是我自己造的假通过**，
-    // 现在换成明确留白：不通过就不写通过。
-    // ⚠️ 必须用**工具输出特有的**前缀 `回声：`（带冒号）。
-    // 我上一版写的是 `shown.includes("回声")` —— 而 mock 传的参数值是
-    // 「来自 mock 的回声」，它**就显示在审批提示里**，于是"工具还没执行"也会通过。
-    // 这是本项目里我第三次自己造出假通过（前两次：fileImport、mcpToolCall 初版）。
-    // 教训：断言要挑**只有成功路径才会出现**的字符串，不能挑会出现在别处的词。
-    const toolEcho = shown.includes("回声：");
-    if (toolEcho) {
-      assert(true, "界面上出现了 MCP 工具的输出（闭环通了）");
-    } else {
-      console.log(
-        "  ⚠ 未完成：模型没有调用 MCP 工具（闭环未验通）—— 需要先扫描 + 打开工具开关",
-      );
-    }
-
     await cleanupNewConversations(before.conversations);
   },
   /**
@@ -727,67 +912,13 @@ const scenarios = {
     await new Promise((r) => setTimeout(r, 200));
     await evalJs(`window.__dsh.clickText(".compare-button", "画图"); return true;`);
 
-    // 等图片出现（应用会把它作为一条助手消息追加进会话）
-    try {
-        // 图片不一定是 <img>：data URL 往往挂在 style 的 background-image 上。
-        // 判据取"整个 DOM 里出现过 data:image"，比盯某个标签稳。
-        // 判据要**三者取或**（上一轮我只留下了一个，反而更窄了）：
-        //   · <img class="bubble-image"> —— 消息里的图片就是这个标签（读源码确认过）
-        //   · DOM 里出现 data:image —— 万一以后改成 background-image 也认
-        //   · 「↻ 重新生成」按钮 —— 它是生成成功后立刻出现的（图片渲染要等一次 DB 回读）
-        await waitFor(
-          `document.querySelectorAll("img.bubble-image").length > 0 ||
-           document.body.innerHTML.includes("data:image") ||
-           Array.from(document.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("重新生成"))`,
-          "图片出现（bubble-image / data:image / 重新生成）",
-          45000,
-        );
-    } catch {
-      const dump = await evalJs(`
-        const notices = Array.from(document.querySelectorAll(".notice, .toast, .error"))
-          .map((el) => el.innerText.trim()).filter(Boolean).join(" | ");
-        const area = Array.from(document.querySelectorAll(".field")).map((el) => el.innerText).join(" ")
-          .replace(/\\n+/g, " ").slice(0, 120);
-        return { notices, tail: document.body.innerText.replace(/\\n+/g, " ").slice(-260) };
-      `);
-      console.log(`  提示：${dump.notices || "(无)"}`);
-        console.log(`  界面尾部：${dump.tail}`);
-        const html = await evalJs(`
-          const list = document.querySelector(".message-list, .messages, main") ?? document.body;
-          return list.innerHTML.replace(/\\s+/g, " ").slice(-700);
-        `);
-        console.log(`  消息区 HTML 尾部：${html}`);
-      throw new Error("图片没有出现（原因见上）");
-    }
-
-    const shown = await evalJs(`
-      const images = Array.from(document.querySelectorAll("img"));
-      const last = images.at(-1);
-      const notices = Array.from(document.querySelectorAll(".notice, .toast"))
-        .map((el) => el.innerText.trim()).filter(Boolean).join(" | ");
-      return {
-        count: images.length,
-        styleImage: document.querySelector('[style*="data:image"]') !== null,
-        regenerate: Array.from(document.querySelectorAll("button")).some((b) => (b.textContent ?? "").includes("重新生成")),
-        src: (last?.src ?? "").slice(0, 40),
-        notices,
-        text: document.body.innerText.replace(/\\n+/g, " ").slice(-160),
-      };
-    `);
-    console.log(`  图片 ${shown.count} 张，最后一张 src 开头：${shown.src}`);
-    if (shown.notices) console.log(`  提示：${shown.notices.slice(0, 100)}`);
-    const hasImage = shown.count > 0 || shown.styleImage || shown.regenerate;
-    // ⚠️ 上面这条可以被「重新生成」按钮满足，所以**单独它不算证据**。
-    // 真正的证据是：落库的那条助手消息里确实带着图片（images_json 非空且是 data URL）。
+    await waitFor(`document.querySelector(".send-button.stop") &&
+      Array.from(document.querySelectorAll(".from-user")).some((el) => el.innerText.includes(${JSON.stringify(prompt)}))`,
+      "画图受理后显示用户消息和停止按钮", 10000);
+    await waitFor(`Array.from(document.querySelectorAll(".from-ai img.bubble-image"))
+      .some((image) => image.complete && image.naturalWidth > 0)`, "本轮助手图片已解码", 30000);
     const stored = lastAssistantImages();
-    console.log(`  落库的图片字段：${stored.slice(0, 40)}…（${stored.length} 字符）`);
-    assert(stored.includes("data:image"), "落库的助手消息里确实带着图片（不是只有按钮）");
-    assert(hasImage, "界面上出现了图片相关的元素（三者之一）");
-    if (shown.count > 0) {
-      assert(shown.src.startsWith("data:image") || shown.src.startsWith("http"), `图片是 data URL 或 http：${shown.src}`);
-    }
-    assert(!shown.notices.includes("失败"), `没有失败提示：${shown.notices.slice(0, 80)}`);
-
+    assert(stored.includes("data:image"), "落库的助手消息带有图片");
     const after = dbCounts();
     console.log(`  数据库：消息 ${before.messages} → ${after.messages}`);
     assert(after.messages >= before.messages + 2, "画图这一轮一问一答都落库了（含图片）");
@@ -805,6 +936,12 @@ const scenarios = {
    */
   async compareRun() {
     await expandWindow();
+    await evalJs(`
+      window.__dsh.setValue(document.querySelector(".composer textarea"), "验收采用目标");
+      document.querySelector(".send-button").click();
+      return true;
+    `);
+    await waitFor(`document.querySelector(".from-ai") && !document.querySelector(".send-button.stop")`, "采用目标已持久化");
     const before = dbCounts();
 
     // 先把问题写进输入框，**再**打开对比面板：
@@ -879,6 +1016,17 @@ const scenarios = {
       after.conversations === before.conversations && after.messages === before.messages,
       "对比**没有**写进聊天记录（这是它的设计承诺）",
     );
+
+    await waitFor(`Array.from(document.querySelectorAll(".compare-col-foot button")).some(
+      (button) => button.textContent.includes("采用这条") && !button.disabled)`, "可采用已完成的模型回答");
+    await evalJs(`
+      const button = Array.from(document.querySelectorAll(".compare-col-foot button"))
+        .find((button) => button.textContent.includes("采用这条") && !button.disabled);
+      button.click();
+      return true;
+    `);
+    await waitFor(`document.querySelector(".compare-notice")?.textContent.includes("已采用")`, "真实 IPC 采纳后回读");
+    assert(dbCounts().messages === before.messages + 2, "采纳原子保存一问一答");
 
     await evalJs(`
       const close = Array.from(document.querySelectorAll("button")).find((b) =>
@@ -1018,7 +1166,7 @@ const scenarios = {
     const fixture = resolve("src-tauri/tests/fixtures/fake-mcp-server.mjs");
     if (!existsSync(fixture)) throw new Error(`找不到假 MCP 服务端：${fixture}`);
 
-    const configPath = join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "providers.json");
+    const configPath = join(DATA_ROOT, "providers.json");
     const readServers = () => {
       try {
         return JSON.parse(readFileSync(configPath, "utf8")).mcpServers ?? [];
@@ -1428,7 +1576,7 @@ const scenarios = {
    * 清理原则：只删**这次跑出来的**那个导出文件，用户原有的导出一律不碰。
    */
   async backup() {
-    const exportsDir = join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "exports");
+    const exportsDir = join(DATA_ROOT, "exports");
     const listExports = () => {
       try {
         return readdirSync(exportsDir);
@@ -1508,7 +1656,7 @@ const scenarios = {
    * 或者「保存了但键名对不上」—— 单测覆盖不到这种跨进程的事。
    */
   async persistence() {
-    const configPath = join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "providers.json");
+    const configPath = join(DATA_ROOT, "providers.json");
     const readFlag = () => {
       try {
         return JSON.parse(readFileSync(configPath, "utf8")).checkUpdatesOnStart;
@@ -1892,7 +2040,7 @@ function assert(condition, description) {
  * 因为"界面里现填再扫描"那条路目前不出结果（见 mcpScan 的注释）。
  */
 function seedMcpServer(fixture) {
-  const path = join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "providers.json");
+  const path = join(DATA_ROOT, "providers.json");
   const config = JSON.parse(readFileSync(path, "utf8"));
   const previous = config.mcpServers ?? [];
   config.mcpServers = [
@@ -1903,7 +2051,7 @@ function seedMcpServer(fixture) {
 }
 
 function restoreMcpServers(previous) {
-  const path = join(homedir(), "AppData", "Roaming", "com.floatai.desktop", "providers.json");
+  const path = join(DATA_ROOT, "providers.json");
   const config = JSON.parse(readFileSync(path, "utf8"));
   config.mcpServers = previous;
   writeFileSync(path, JSON.stringify(config, null, 2), "utf8");
@@ -1919,13 +2067,13 @@ async function main() {
 
   // mcpScan 需要在应用启动**之前**就把服务器写进配置
   // 只要这次要跑的场景里包含 mcpScan 就预置（全套跑时也一样）
-  const willRunScan = !ONLY || ONLY === "mcpScan" || ONLY === "mcpToolCall";
+  const willRunScan = !ONLY || ONLY.includes("mcpScan") || ONLY.includes("mcpToolCall");
   const seeded = willRunScan
     ? seedMcpServer(resolve("src-tauri/tests/fixtures/fake-mcp-server.mjs"))
     : null;
 
   console.log(`启动应用：${EXE}`);
-  const child = spawn(EXE, [], {
+  const child = desktopChild = spawn(EXE, [], {
     env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` },
     stdio: "ignore",
   });
@@ -1937,7 +2085,12 @@ async function main() {
     try {
       const response = await fetch(`http://127.0.0.1:${PORT}/json`);
       const list = await response.json();
-      target = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? null;
+      for (const candidate of list.filter((item) => item.type === "page" && item.webSocketDebuggerUrl)) {
+        await connect(candidate.webSocketDebuggerUrl);
+        const ready = await evalJs(`return window.__TAURI_INTERNALS__?.metadata?.currentWebview?.label === "main" && !!document.querySelector(".app");`);
+        if (ready) { target = candidate; break; }
+        socket.close();
+      }
     } catch {
       // 还没起来
     }
@@ -1947,13 +2100,19 @@ async function main() {
     throw new Error("等不到 WebView2 的调试端口");
   }
 
-  await connect(target.webSocketDebuggerUrl);
   await send("Runtime.enable");
   // 等页面真的加载完（刚连上时它可能还停在 about:blank）
   await waitFor(`document.title && document.title !== "about:blank" && document.readyState === "complete"`, "页面加载完成", 25000);
   await injectHelpers();
   // 等 React 挂载完成
   await waitFor(`document.querySelector("textarea")`, "界面挂载完成", 20000);
+  if (args.acceptance) {
+    const info = await ipc("app_info");
+    if (!info.dbPath.toLowerCase().startsWith(DATA_ROOT.toLowerCase() + "\\")) {
+      child.kill();
+      throw new Error("应用未使用隔离验收数据库");
+    }
+  }
   console.log(`已连上：${target.title}\n`);
 
   if (args.dump) {
@@ -1966,7 +2125,7 @@ async function main() {
     process.exit(0);
   }
 
-  const names = ONLY ? [ONLY] : Object.keys(scenarios);
+  const names = ONLY ?? Object.keys(scenarios).filter((name) => !name.startsWith("personal"));
   for (const name of names) {
     const scenario = scenarios[name];
     if (!scenario) throw new Error(`没有这个场景：${name}`);
@@ -1990,6 +2149,7 @@ async function main() {
 }
 
 main().catch((e) => {
+  if (!KEEP && desktopChild?.exitCode === null) desktopChild.kill();
   console.error(`驱动失败：${e.message}`);
   process.exit(2);
 });

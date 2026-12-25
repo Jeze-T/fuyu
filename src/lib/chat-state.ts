@@ -44,7 +44,11 @@ export function visibleMessages(
   state: Pick<ChatStreamState, "messages" | "live" | "activeId">,
 ): UiMessage[] {
   const inFlight = state.activeId ? state.live[state.activeId] : undefined;
-  return inFlight ? [...state.messages, inFlight] : state.messages;
+  if (!inFlight) return state.messages;
+  if (state.messages.some((message) => message.id === inFlight.id)) {
+    return state.messages.map((message) => message.id === inFlight.id ? inFlight : message);
+  }
+  return [...state.messages, inFlight];
 }
 
 export function toUiMessages(stored: StoredMessage[]): UiMessage[] {
@@ -63,6 +67,7 @@ export function toUiMessages(stored: StoredMessage[]): UiMessage[] {
     summarized: 0,
     tools: [],
     images: m.images ?? [],
+    ...(m.generationKind ? { generationKind: m.generationKind } : {}),
   }));
 }
 
@@ -132,8 +137,10 @@ export function reduceChatEvent(
   });
 
   switch (event.type) {
+    case "queued":
+      return replaceLive({ ...current, queued: true });
     case "start":
-      return replaceLive({ ...current, streaming: true });
+      return replaceLive({ ...current, queued: false, streaming: true });
 
     case "delta":
       return replaceLive({ ...current, content: current.content + event.text });

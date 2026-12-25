@@ -24,9 +24,31 @@
 import { createServer } from "node:http";
 
 const PORT = Number(process.argv[2] ?? 8765);
+const controlled = process.argv.includes("--acceptance");
+const observed = [];
+const waiting = new Map();
+
+// Keep a bounded fixture log. Requests in this mode use synthetic test inputs only.
+function record(item) {
+  observed.push(item);
+  if (observed.length > 300) observed.shift();
+}
+
+async function hold(name, response) {
+  await new Promise((resolve) => {
+    const timeout = setTimeout(done, 60_000);
+    function done() {
+      clearTimeout(timeout);
+      waiting.delete(name);
+      resolve();
+    }
+    waiting.set(name, done);
+    response.once("close", done);
+  });
+}
 
 const PNG_1X1 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQS9j1HwAEMAJAGe1caQAAAABJRU5ErkJggg==";
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -79,6 +101,15 @@ function pickTool(body) {
 
 const server = createServer(async (req, res) => {
   const url = req.url ?? "";
+  if (controlled && url === "/acceptance/requests") {
+    sendJson(res, 200, { observed, waiting: [...waiting.keys()] });
+    return;
+  }
+  if (controlled && req.method === "POST" && url === "/acceptance/release") {
+    for (const release of waiting.values()) release();
+    sendJson(res, 200, {});
+    return;
+  }
   const raw = await readBody(req);
   let body = {};
   try {
@@ -91,6 +122,15 @@ const server = createServer(async (req, res) => {
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   const lastText = typeof lastUser?.content === "string" ? lastUser.content : "";
   const toolInfo = pickTool(body);
+  if (controlled && (url.includes("/chat/completions") || url.includes("/images/generations"))) {
+    record({ url, model: body.model, stream: Boolean(body.stream), text: lastText || body.prompt,
+      messages: messages.length, system: messages[0]?.role === "system" ? messages[0].content : null,
+      tools: toolInfo.all.length,
+      toolResults: messages.filter(({ role }) => role === "tool").map(({ content }) => String(content)),
+    });
+    if (lastText.startsWith("acceptance-hold-")) await hold(lastText, res);
+    if (res.destroyed) return;
+  }
 
   console.log(
     `${req.method} ${url} stream=${Boolean(body.stream)} 消息=${messages.length} 工具=${
@@ -104,6 +144,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.includes("/images/generations")) {
+    if (controlled) await new Promise((resolve) => setTimeout(resolve, 1200));
     console.log(`  → 回一张 1x1 PNG（画图请求的提示词：${JSON.stringify(body.prompt ?? "")}）`);
     sendJson(res, 200, {
       created: Math.floor(Date.now() / 1000),

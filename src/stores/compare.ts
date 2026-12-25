@@ -20,6 +20,7 @@ import {
   type CompareResult,
   type CompareTarget,
 } from "../lib/compare";
+import { useChat } from "./chat";
 import { api } from "../services/api";
 import { onChatEvent } from "../services/events";
 import type { SequencedChatEvent } from "../types";
@@ -36,6 +37,7 @@ function newRequestId(): string {
 interface CompareStore {
   open: boolean;
   question: string;
+  submittedQuestion: string;
   targets: CompareTarget[];
   results: CompareResult[];
   /** 面板级的提示（例如「至少要选 2 个模型」）。 */
@@ -69,6 +71,7 @@ function labelsFor(targets: CompareTarget[]): Record<string, string> {
 export const useCompare = create<CompareStore>((set, get) => ({
   open: false,
   question: "",
+  submittedQuestion: "",
   targets: [],
   results: [],
   notice: null,
@@ -88,7 +91,7 @@ export const useCompare = create<CompareStore>((set, get) => ({
     const normalized = normalizeTargets(targets);
     set({ targets: normalized });
     // 存下来是为了下次打开不用重选。失败不影响本次使用（只是没记住）。
-    await api.updateSettings({ compareTargets: normalized }).catch(() => undefined);
+    await useConfig.getState().patch({ compareTargets: normalized }).catch(() => undefined);
   },
 
   run: async () => {
@@ -106,7 +109,7 @@ export const useCompare = create<CompareStore>((set, get) => ({
 
     const normalized = normalizeTargets(targets);
     const next = makeResults(normalized, labelsFor(normalized), () => newRequestId());
-    set({ results: next, notice: null });
+    set({ results: next, submittedQuestion: question.trim(), notice: null });
 
     // 并发发出去。`chat_send` 是**立刻返回**的（真正的流在后面 spawn），
     // 所以这里不需要等谁：内容靠事件回来。
@@ -144,7 +147,7 @@ export const useCompare = create<CompareStore>((set, get) => ({
   },
 
   adopt: async (requestId, conversationId) => {
-    const { results, question } = get();
+    const { results, submittedQuestion } = get();
     const result = results.find((r) => r.requestId === requestId);
     if (!result || !canAdopt(result)) return;
     if (conversationId === null) {
@@ -153,12 +156,15 @@ export const useCompare = create<CompareStore>((set, get) => ({
     }
     try {
       await api.adoptAnswer({
+        requestId: `adopt_${requestId}`,
         conversationId,
-        question,
+        question: submittedQuestion,
         answer: result.content,
         providerId: result.providerId,
         modelKey: result.modelKey,
       });
+      await useChat.getState().reloadConversation(conversationId);
+      void useChat.getState().refreshConversations();
       set((state) => ({
         results: state.results.map((r) =>
           r.requestId === requestId ? { ...r, adopted: true } : r,

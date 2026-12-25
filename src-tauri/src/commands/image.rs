@@ -4,15 +4,15 @@
 //! `chat/completions` 换成 `images/generations` —— 不需要引入「图片服务商」
 //! 这个新概念。
 
-use serde::Serialize;
-use tauri::State;
-
+use super::chat::{finalize_start_failure, terminal_event, EventEmitter};
 use crate::api::image;
 use crate::api::openai;
 use crate::errors::{code, AppError, AppResult};
+use crate::generation::HistoryAccess;
+use crate::models::chat::{AcceptedTurn, ChatEvent, ChatSubmitRequest, MessageStatus};
 use crate::state::AppState;
-use crate::storage::config::ConfigStore;
-use crate::storage::database::Database;
+use crate::storage::config::AppConfig;
+use crate::storage::database::{AdmittedOutput, Database, TurnTarget};
 use crate::storage::secrets;
 
 /// 提示词长度上限。
@@ -21,27 +21,25 @@ use crate::storage::secrets;
 /// 并说清楚 —— 用户面对「请求被拒绝」根本不知道是自己写太长。
 const MAX_PROMPT_CHARS: usize = 4000;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GeneratedImage {
-    /// `data:image/png;base64,...`，直接就能放进消息的图片字段。
-    pub data_url: String,
-    pub mime: String,
-    pub bytes: usize,
-    pub model: String,
-    /// 用户原本写的提示词。
-    pub prompt: String,
-    /// 服务商回写的、它实际用的提示词（有的会改写）。
-    pub revised_prompt: Option<String>,
+struct GeneratedImage {
+    data_url: String,
+    prompt: String,
 }
 
-#[tauri::command]
-pub async fn generate_image(
-    state: State<'_, AppState>,
-    config: State<'_, ConfigStore>,
+struct PreparedImage {
+    provider_id: String,
+    prompt: String,
+    model: String,
+    size: String,
+    url: String,
+    api_key: String,
+}
+
+fn prepare_image(
+    config: &AppConfig,
     prompt: String,
     size: Option<String>,
-) -> AppResult<GeneratedImage> {
+) -> AppResult<PreparedImage> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err(AppError::invalid("先描述一下想画什么"));
@@ -53,7 +51,8 @@ pub async fn generate_image(
         )));
     }
 
-    let (provider, model, configured_size) = config.read(|cfg| {
+    let (provider, model, configured_size) = {
+        let cfg = config;
         let provider = cfg
             .provider(&cfg.image_provider_id)
             .cloned()
@@ -69,7 +68,7 @@ pub async fn generate_image(
             cfg.image_model.trim().to_string(),
             cfg.image_size.clone(),
         )
-    });
+    };
 
     let provider = provider
         .ok_or_else(|| AppError::invalid("还没有可用的服务商，请先到「设置 → 模型」里配置"))?;
@@ -100,84 +99,97 @@ pub async fn generate_image(
             .filter(|s| !s.is_empty())
             .unwrap_or(configured_size.as_str()),
     )?;
-    let client = state.client();
-
-    let (bytes, mime, revised_prompt) =
-        fetch_image(&client, &url, &api_key, &model, &prompt, &size).await?;
-
-    Ok(GeneratedImage {
-        data_url: image::to_data_url(mime, &bytes),
-        mime: mime.to_string(),
-        bytes: bytes.len(),
-        model,
+    Ok(PreparedImage {
+        provider_id: provider.id,
         prompt,
-        revised_prompt,
+        model,
+        size,
+        url,
+        api_key,
     })
 }
 
-/// 把生成的图片写进会话：一条用户消息（就是那句描述）+ 一条带图的助手消息。
-///
-/// 为什么由后端一次做完，而不是前端分两步调 `saveUserMessage` 再存图：
-/// 分两步就会出现「用户消息写进去了、图片那步失败了」的中间状态 ——
-/// 会话里留下一条没有回答的提问。一个事务里做完，要么都进要么都不进。
-#[tauri::command]
-pub async fn append_image_turn(
-    db: State<'_, Database>,
-    conversation_id: String,
-    prompt: String,
-    image: String,
-    model: String,
-) -> AppResult<AdoptedImage> {
-    let prompt = prompt.trim().to_string();
-    if image.trim().is_empty() {
-        return Err(AppError::invalid("图片内容为空"));
+impl PreparedImage {
+    async fn generate(&self, client: &reqwest::Client) -> AppResult<GeneratedImage> {
+        let (bytes, mime, _) = fetch_image(
+            client,
+            &self.url,
+            &self.api_key,
+            &self.model,
+            &self.prompt,
+            &self.size,
+        )
+        .await?;
+        Ok(GeneratedImage {
+            data_url: image::to_data_url(mime, &bytes),
+            prompt: self.prompt.clone(),
+        })
     }
-    if db.get_conversation(&conversation_id)?.is_none() {
-        return Err(AppError::invalid("会话不存在了（可能已被删除）"));
-    }
+}
 
-    let user_message_id = if prompt.is_empty() {
-        String::new()
-    } else {
-        db.insert_message(
-            &conversation_id,
-            "user",
-            &prompt,
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?
+pub(super) fn submit_image(
+    app: tauri::AppHandle,
+    state: &AppState,
+    config: &AppConfig,
+    db: &Database,
+    request: &ChatSubmitRequest,
+    id: &str,
+    access: HistoryAccess,
+) -> AppResult<AcceptedTurn> {
+    let input = db.pending_user_input(id, request)?;
+    let prepared = prepare_image(config, input.content, None)?;
+    let registration = state.register_cancellation(&request.request_id, Some(id))?;
+    let images_model = TurnTarget {
+        conversation_id: id,
+        provider_id: &prepared.provider_id,
+        model_key: &prepared.model,
     };
-    // 助手那条的正文是一句说明，图片挂在 `images` 上 —— 这样它在历史里
-    // 既能被搜索到（有文字），又能被渲染成图（有图）。
-    let caption = format!("🎨 已按「{prompt}」生成图片");
-    let assistant_message_id = db.insert_message(
-        &conversation_id,
-        "assistant",
-        &caption,
-        std::slice::from_ref(&image),
-        None,
-        None,
-        Some(&model),
-        None,
-        None,
-    )?;
-    db.touch_conversation_only(&conversation_id)?;
-
-    Ok(AdoptedImage {
-        user_message_id,
-        assistant_message_id,
-    })
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdoptedImage {
-    pub user_message_id: String,
-    pub assistant_message_id: String,
+    let accepted = db.admit_turn(&images_model, request, None)?;
+    let turn = accepted.clone();
+    let db = db.clone();
+    let client = state.client();
+    let slot = state.scheduler.enqueue();
+    let emitter = EventEmitter::new(app);
+    emitter.emit(ChatEvent::Queued {
+        request_id: turn.request_id.clone(),
+    });
+    tauri::async_runtime::spawn(async move {
+        let token = registration.token.clone();
+        let slot = slot.start(&token).await;
+        let cancellation = || AppError::new(code::CANCELLED, "已取消画图");
+        let result = if slot.is_some() {
+            registration.mark_running();
+            emitter.emit(ChatEvent::Start {
+                request_id: turn.request_id.clone(),
+            });
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(cancellation()),
+                result = prepared.generate(&client) => result,
+            }
+        } else {
+            Err(cancellation())
+        };
+        let result = match result {
+            Ok(image) => db.finalize_turn(
+                &turn,
+                AdmittedOutput {
+                    content: &format!("🎨 已按「{}」生成图片", image.prompt),
+                    reasoning: None,
+                    images: &[image.data_url],
+                    input_tokens: None,
+                    output_tokens: None,
+                    status: MessageStatus::Ok,
+                    error: None,
+                },
+            ),
+            Err(error) => Err(finalize_start_failure(&db, Some(&turn), error)),
+        };
+        drop(access);
+        drop(registration);
+        emitter.emit(terminal_event(&turn.request_id, result));
+    });
+    Ok(accepted)
 }
 
 /// 发请求 → 必要时去掉 `response_format` 重试 → 拿到图片字节。

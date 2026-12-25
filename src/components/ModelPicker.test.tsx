@@ -12,15 +12,23 @@
 
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProvidersState } from "../types";
 
 const { holder } = vi.hoisted(() => ({
-  holder: { state: null as unknown },
+  holder: { state: null as ProvidersState | null },
 }));
 
-vi.mock("../stores/providers", () => ({
-  useProviders: (selector: (s: unknown) => unknown) =>
-    selector({ state: holder.state, setDefault: () => {} }),
-}));
+vi.mock("../stores/providers", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../stores/providers")>();
+  return {
+    ...actual,
+    useProviders: (selector: (state: unknown) => unknown) => selector({ state: holder.state }),
+    currentTarget: () => {
+      actual.useProviders.setState({ state: holder.state });
+      return actual.currentTarget();
+    },
+  };
+});
 vi.mock("../stores/ui", () => ({
   useUi: (selector: (s: unknown) => unknown) => selector({ pushNotice: () => {} }),
 }));
@@ -73,7 +81,7 @@ describe("ModelPicker 里的收藏", () => {
 
   it("默认模型仍然被选中（收藏不该顺手动默认模型）", () => {
     const html = renderToStaticMarkup(<ModelPicker />);
-    expect(html).toContain('value="model-plain"');
+    expect(html).toContain('value="model-plain" selected=""');
   });
 
   it("一个都没收藏时顺序保持原样", () => {

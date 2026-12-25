@@ -12,6 +12,7 @@ const api = {
   chatSend: vi.fn(),
   chatCancel: vi.fn(),
   adoptAnswer: vi.fn(),
+  listConversations: vi.fn(async () => []),
   updateSettings: vi.fn(),
 };
 
@@ -106,6 +107,7 @@ describe("run", () => {
   it("少选 / 空问题直接给提示，不发请求", async () => {
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       targets: [{ providerId: "deepseek", modelKey: "deepseek-chat" }],
     });
     await useCompare.getState().run();
@@ -121,6 +123,7 @@ describe("run", () => {
   it("上一轮还在跑时不开新的（否则两轮结果混在一起）", async () => {
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       targets: [
         { providerId: "deepseek", modelKey: "deepseek-chat" },
         { providerId: "openai", modelKey: "gpt-4o" },
@@ -157,6 +160,7 @@ describe("run", () => {
     });
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       targets: [
         { providerId: "deepseek", modelKey: "deepseek-chat" },
         { providerId: "openai", modelKey: "gpt-4o" },
@@ -177,6 +181,7 @@ describe("handleEvent", () => {
   it("增量只落到自己那一列", async () => {
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       targets: [
         { providerId: "deepseek", modelKey: "deepseek-chat" },
         { providerId: "openai", modelKey: "gpt-4o" },
@@ -200,6 +205,7 @@ describe("handleEvent", () => {
   it("认不出的 requestId 不改任何状态", async () => {
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       targets: [
         { providerId: "deepseek", modelKey: "deepseek-chat" },
         { providerId: "openai", modelKey: "gpt-4o" },
@@ -245,6 +251,7 @@ describe("adopt", () => {
   it("采用成功会标上「已采用」", async () => {
     useCompare.setState({
       question: "问题",
+      submittedQuestion: "问题",
       results: [
         {
           providerId: "a",
@@ -265,6 +272,7 @@ describe("adopt", () => {
     await useCompare.getState().adopt("r1", "conv-1");
 
     expect(api.adoptAnswer).toHaveBeenCalledWith({
+      requestId: "adopt_r1",
       conversationId: "conv-1",
       question: "问题",
       answer: "答案",

@@ -1,8 +1,6 @@
-import { useEffect, useRef } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-
 import { api } from "../services/api";
-import { useChat } from "../stores/chat";
+import { useWindowDrag } from "../lib/window-drag";
+import { currentConversation, useChat } from "../stores/chat";
 import { useConfig } from "../stores/config";
 import { useUi } from "../stores/ui";
 
@@ -20,45 +18,23 @@ export function TitleBar() {
   const sidebarHidden = useUi((s) => s.sidebarHidden);
   const newConversation = useChat((s) => s.newConversation);
 
-  /** 这次按下是不是真的进了「拖窗口」流程。 */
-  const dragging = useRef(false);
-
-  const onDragStart = (event: React.MouseEvent) => {
-    if (event.buttons !== 1) return;
-    // 按钮上不要启动拖动。子元素的 `stopPropagation` 挂在 `onClick` 上，
-    // 拦不住 `mousedown` —— 按 ☰ / ⚙ / ✕ 时手抖两三个像素就会变成拖窗口：
-    // 那一次点击丢失（要再点一次），窗口还会跟着跳一下。
-    if ((event.target as HTMLElement).closest("button")) return;
-    dragging.current = true;
-    void getCurrentWindow().startDragging();
-  };
-
-  // 「记住窗口位置」只在**真的拖过窗口之后**才写一次。
-  //
-  // 之前是挂在 App 的 `onMouseUp` 上：在应用里随便点一下按钮、
-  // 拖一下滑块、选一段文字都会触发 `save_window_position`，而它会重写整个
-  // 配置文件（临时文件 + fsync + rename）——一分钟能写出几十次 fsync。
-  useEffect(() => {
-    const onMouseUp = () => {
-      if (!dragging.current) return;
-      dragging.current = false;
-      if (useConfig.getState().config?.rememberWindowPosition) {
-        void api.saveWindowPosition();
-      }
-    };
-    window.addEventListener("mouseup", onMouseUp);
-    return () => window.removeEventListener("mouseup", onMouseUp);
-  }, []);
+  const onDragStart = useWindowDrag();
+  const alwaysOnTop = useConfig((s) => s.config?.alwaysOnTop ?? false);
+  const patch = useConfig((s) => s.patch);
+  const activeTitle = useChat((s) => currentConversation(s)?.title);
 
   const switchMode = async (next: boolean) => {
-    setExpanded(next);
-    await api.setWindowMode(next);
+    try {
+      await api.setWindowMode(next);
+      setExpanded(next);
+    } catch {
+      useUi.getState().pushNotice("切换窗口模式失败");
+    }
   };
 
   return (
     <header className="titlebar" onMouseDown={onDragStart}>
-      {expanded ? (
-        <button
+      <button
           className="icon-button"
           title={sidebarHidden ? "显示历史" : "隐藏历史"}
           onClick={(e) => {
@@ -68,9 +44,7 @@ export function TitleBar() {
         >
           ☰
         </button>
-      ) : null}
-
-      <span className="brand">浮语</span>
+      <span className="brand" title={activeTitle}>{activeTitle ?? "浮语"}</span>
 
       {expanded ? (
         <button
@@ -85,6 +59,15 @@ export function TitleBar() {
       ) : null}
 
       <div className="titlebar-spacer" />
+
+      <button
+        className="icon-button"
+        title={alwaysOnTop ? "取消置顶" : "窗口置顶"}
+        aria-pressed={alwaysOnTop}
+        onClick={() => void patch({ alwaysOnTop: !alwaysOnTop }).catch(() => undefined)}
+      >
+        ↑
+      </button>
 
       <button
         className="icon-button"

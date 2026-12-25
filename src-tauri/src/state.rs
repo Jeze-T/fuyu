@@ -46,9 +46,11 @@ pub struct AppState {
     /// 请求时只 clone 一次（`reqwest::Client` 内部就是 `Arc`，clone 很便宜），
     /// 绝不长时间持锁。
     pub http: Mutex<reqwest::Client>,
+    pub scheduler: crate::generation::Scheduler,
+    pub settings_gate: Mutex<()>,
     /// 每个在跑的生成任务一个取消令牌，键是 `request_id`。
     /// `chat_cancel` 只是把对应令牌 flip 一下，流循环自己会退出。
-    pub cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    cancellations: Arc<Mutex<HashMap<String, TaskCancellation>>>,
     /// 等待审批的工具调用，键 `request_id:call_id`。
     /// `chat_approve_tool` 通过这个表找到对应的 `oneshot` 并把它唤醒。
     pub tool_approvals: PendingToolApprovals,
@@ -67,6 +69,8 @@ impl AppState {
         Self {
             // 配置还没读出来，先用默认值建一个；启动流程读到配置后会重建。
             http: Mutex::new(build_http_client(None, true)),
+            scheduler: crate::generation::Scheduler::default(),
+            settings_gate: Mutex::new(()),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             tool_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_tool_approvals: Arc::new(Mutex::new(HashSet::new())),
@@ -84,24 +88,131 @@ impl AppState {
         *self.http.lock().unwrap_or_else(|e| e.into_inner()) = client;
     }
 
-    pub fn register_cancellation(&self, request_id: &str) -> CancellationToken {
-        let token = CancellationToken::new();
+    pub fn register_cancellation(
+        &self,
+        request_id: &str,
+        conversation_id: Option<&str>,
+    ) -> crate::errors::AppResult<TaskRegistration> {
+        self.register_task(request_id, conversation_id, CancellationToken::new(), false)
+    }
+
+    pub fn register_task(
+        &self,
+        request_id: &str,
+        conversation_id: Option<&str>,
+        token: CancellationToken,
+        background: bool,
+    ) -> crate::errors::AppResult<TaskRegistration> {
+        let mut map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(request_id) {
+            return Err(crate::errors::AppError::invalid("请求 ID 正在执行"));
+        }
+        map.insert(
+            request_id.to_owned(),
+            TaskCancellation {
+                token: token.clone(),
+                conversation_id: conversation_id.map(str::to_owned),
+                running: false,
+                background,
+            },
+        );
+        self.scheduler.notify_writers();
+        Ok(TaskRegistration {
+            token,
+            id: request_id.to_owned(),
+            entries: self.cancellations.clone(),
+        })
+    }
+
+    pub fn task_state(&self, request_id: &str) -> Option<&'static str> {
         self.cancellations
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(request_id.to_string(), token.clone());
-        token
+            .unwrap_or_else(|error| error.into_inner())
+            .get(request_id)
+            .map(|task| if task.running { "running" } else { "queued" })
     }
 
     pub fn cancel(&self, request_id: &str) -> bool {
         let map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(request_id) {
-            Some(token) => {
-                token.cancel();
-                true
-            }
-            None => false,
+        if let Some(task) = map.get(request_id) {
+            task.token.cancel();
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn cancel_summary(&self, id: &str) -> bool {
+        let map = self
+            .cancellations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut cancelling = false;
+        for task in map.values() {
+            if task.background && task.conversation_id.as_deref() == Some(id) {
+                task.token.cancel();
+                cancelling = true;
+            }
+        }
+        cancelling
+    }
+
+    pub fn cancel_all(&self) {
+        let map = self
+            .cancellations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for task in map.values() {
+            task.token.cancel();
+        }
+    }
+
+    pub fn cancel_conversation_tasks(&self, id: Option<&str>) {
+        let map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
+        for task in map.values() {
+            if task
+                .conversation_id
+                .as_deref()
+                .is_some_and(|conv| id.is_none_or(|id| id == conv))
+            {
+                task.token.cancel();
+            }
+        }
+    }
+}
+
+struct TaskCancellation {
+    token: CancellationToken,
+    conversation_id: Option<String>,
+    running: bool,
+    background: bool,
+}
+
+pub struct TaskRegistration {
+    pub token: CancellationToken,
+    id: String,
+    entries: Arc<Mutex<HashMap<String, TaskCancellation>>>,
+}
+
+impl TaskRegistration {
+    pub fn mark_running(&self) {
+        if let Some(task) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&self.id)
+        {
+            task.running = true;
+        }
+    }
+}
+
+impl Drop for TaskRegistration {
+    fn drop(&mut self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 

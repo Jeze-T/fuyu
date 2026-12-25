@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "selection",
+  "description": "划词窗口只监听定向的选区和生成事件。",
+  "windows": ["selection"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

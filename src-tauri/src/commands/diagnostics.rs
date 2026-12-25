@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::diagnostics::LogEntry;
 use crate::errors::AppResult;
@@ -110,12 +110,26 @@ fn reset_keeping_providers(cfg: &mut AppConfig) {
 
 /// 重置全部设置（保留服务商与密钥）。
 #[tauri::command]
-pub async fn reset_settings(config: State<'_, ConfigStore>) -> AppResult<AppConfig> {
-    config.update(|cfg| {
+pub async fn reset_settings(
+    app: tauri::AppHandle,
+    config: State<'_, ConfigStore>,
+) -> AppResult<AppConfig> {
+    let state = app.state::<crate::state::AppState>();
+    let _settings = state
+        .settings_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let settings = config.update(|cfg| {
         reset_keeping_providers(cfg);
         // 返回重置后的整份配置：前端拿它直接刷新界面，不用再读一次。
         Ok(cfg.clone())
-    })
+    })?;
+    state
+        .scheduler
+        .set_limit(settings.max_concurrent_generations);
+    crate::window::manager::apply_always_on_top(&app, settings.always_on_top)?;
+    crate::window::selection::apply_setting(&app)?;
+    Ok(settings)
 }
 
 /// 删除**所有**服务商的 API Key。

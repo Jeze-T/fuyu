@@ -113,8 +113,6 @@ describe("reduceChatEvent · 增量", () => {
       requestId: "r1",
       seq: 1,
       conversationId: "c1",
-      summary: "用户在做读书笔记。",
-      coveredMessages: 30,
     });
     expect(patch).toBeNull();
   });

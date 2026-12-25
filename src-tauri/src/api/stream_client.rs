@@ -49,13 +49,6 @@ pub struct StreamOutcome {
     pub tool_calls: Vec<ToolCall>,
 }
 
-impl StreamOutcome {
-    /// 有没有值得写进历史的内容。
-    pub fn has_content(&self) -> bool {
-        !self.content.trim().is_empty()
-    }
-}
-
 // ------------------------------------------------------------------ 发送
 
 /// 发送请求；**只在流开始之前**重试。

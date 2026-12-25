@@ -10,22 +10,24 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 
-use crate::agent::{context, summary};
+use crate::agent::context;
 use crate::api::stream_client::{self, StreamOutcome};
 use crate::api::{complete, openai};
 use crate::errors::{code, AppError, AppResult};
+use crate::generation::HistoryAccess;
 use crate::models::chat::{
-    ChatEvent, ChatMessage, ChatSendRequest, MessageStatus, SequencedChatEvent, ToolCall,
+    AcceptedTurn, ChatEvent, ChatMessage, ChatSendRequest, MessageStatus, SequencedChatEvent,
+    ToolCall,
 };
 use crate::state::{
     AppState, ApprovalScope, ApprovalVerdict, PendingToolApproval, PendingToolApprovals,
     SessionToolApprovals,
 };
 use crate::storage::config::{AppConfig, ConfigStore, ProviderConfig, Skill};
-use crate::storage::database::{Database, DEFAULT_CONVERSATION_TITLE};
+use crate::storage::database::{AdmittedOutput, Database};
 use crate::storage::{new_id, secrets};
 use crate::tools::registry::{self, ToolDefinition};
 
@@ -42,10 +44,6 @@ const TEST_TIMEOUT_SECS: u64 = 30;
 const MAX_AGENT_STEPS: usize = 5;
 /// 敏感工具审批的最长等待时间，超时视为拒绝。
 const APPROVAL_TIMEOUT_SECS: u64 = 60;
-/// 生成滚动摘要时允许的最大输出长度（摘要本身不该很长）。
-const SUMMARY_MAX_TOKENS: u32 = 800;
-/// 生成滚动摘要的请求超时。
-const SUMMARY_TIMEOUT_SECS: u64 = 45;
 /// 单个工具结果回灌给模型时的字符上限。
 ///
 /// `fetch_webpage` 最多能返回 512 KB 正文，原样塞回历史会让**下一轮**请求远超
@@ -57,14 +55,11 @@ const MAX_TOOL_RESULT_CHARS: usize = 8_000;
 
 // ------------------------------------------------------------------ 命令入口
 
-/// 发起一次流式对话。
-///
-/// **立刻返回 `request_id`**，真正的网络与解析在后台任务里跑；前端拿到 ID
-/// 后靠 `chat-event` 通道收数据。
-///
-/// 声明成 `async` 是有意的：Tauri 里**非 async 的命令跑在主线程上**，而这个
-/// 函数要读系统凭据管理器（一次 OS 调用，可能十几毫秒）和配置文件，放在主线程
-/// 会直接卡住界面渲染。`async` 命令会丢到 tokio 运行时上执行。
+mod history_context;
+mod prepared_tools;
+pub mod submit;
+
+/// Compare and selection translation are transient requests.
 #[tauri::command]
 pub async fn chat_send(
     app: AppHandle,
@@ -73,143 +68,288 @@ pub async fn chat_send(
     db: State<'_, Database>,
     request: ChatSendRequest,
 ) -> AppResult<String> {
+    if request.conversation_id.is_some() {
+        return Err(AppError::invalid("持久聊天请使用 chat_submit"));
+    }
     validate_request(&request)?;
+    let snapshot = config.read(Clone::clone);
+    start_temporary(app, &state, &db, snapshot, request, None)
+}
 
-    // 1) 解析服务商与模型。
-    let (provider, mut effective_system_prompt) = config.read(|cfg| {
-        let provider = cfg.provider(&request.provider_id).cloned();
-        let prompt = resolve_system_prompt(cfg, &request);
-        (provider, prompt)
-    });
-    let provider = provider
-        .ok_or_else(|| AppError::invalid(format!("找不到服务商：{}", request.provider_id)))?;
-
-    // 技能：一次性的任务指令，追加到系统提示词。
-    //
-    // 找不到（用户删了这个技能）就当作没选 —— 静默回落而不是报错：技能是一次性的
-    // 装饰，不该因为「它刚好被删了」就让整条消息发不出去。
-    let skill = request
-        .skill_id
+pub(crate) fn selection_translate(
+    app: &AppHandle,
+    text: String,
+    request_id: String,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> AppResult<String> {
+    let snapshot = app.state::<ConfigStore>().read(Clone::clone);
+    let provider = snapshot
+        .default_provider_id
         .as_deref()
-        .and_then(|id| config.read(|cfg| cfg.skills.iter().find(|s| s.id == id).cloned()));
-    if let Some(skill) = &skill {
-        effective_system_prompt = append_system_block(effective_system_prompt, &skill.prompt);
-    }
-
-    // 长期记忆：把与这次提问相关的几条记忆拼进系统提示词。
-    //
-    // 四条考虑：
-    // - **只在本条请求里做一次**（不是每一轮工具循环都做）：多轮工具调用复用同一份
-    //   系统提示词，重复注入只会让它们互相矛盾；
-    // - **默认关闭**：这等于把本地存下来的用户信息发给服务商，与工具开关同一个立场
-    //   （默认关、用户自己开）；
-    // - **技能可以关掉它**：记忆注入不是工具调用，而是往系统提示词里塞本地数据，
-    //   所以 `tools_for` 那套过滤管不到它。「纯离线总结」要真的离线，就必须连
-    //   这一起关掉 —— 否则它一边关掉联网工具、一边把用户档案发出去；
-    // - **检索失败不影响聊天**：记忆是锦上添花，出问题记一条诊断日志就够，
-    //   不能因为查询记忆失败而让整条消息发不出去。
-    if skill_allows_capability(skill.as_ref(), "remember") && config.read(|cfg| cfg.memory_enabled)
-    {
-        let last_user = request
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.as_str());
-        if let Some(query) = last_user {
-            match db.memory_relevant(query, crate::memory::INJECT_LIMIT) {
-                Ok(memories) if !memories.is_empty() => {
-                    let block = crate::memory::prompt_block(&memories);
-                    effective_system_prompt = append_system_block(effective_system_prompt, &block);
-                    let ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
-                    if let Err(e) = db.memory_mark_used(&ids) {
-                        state
-                            .logs
-                            .record("memory", format!("记录记忆使用失败：{e}"));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => state.logs.record("memory", format!("检索记忆失败：{e}")),
-            }
-        }
-    }
-
-    let model = if request.model_key.trim().is_empty() {
-        provider
-            .models
-            .first()
-            .map(|m| m.key.clone())
-            .ok_or_else(|| AppError::invalid("该服务商还没有可用模型"))?
-    } else {
-        request.model_key.clone()
+        .and_then(|id| snapshot.provider(id))
+        .ok_or_else(|| AppError::invalid("请在模型设置中选择默认服务商"))?;
+    let model = snapshot
+        .default_model_key
+        .as_ref()
+        .filter(|key| provider.models.iter().any(|entry| &entry.key == *key))
+        .or_else(|| provider.models.first().map(|model| &model.key))
+        .ok_or_else(|| AppError::invalid("请在模型设置中选择默认模型"))?;
+    let request = ChatSendRequest {
+        provider_id: provider.id.clone(),
+        model_key: model.clone(),
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            content: text,
+            ..ChatMessage::default()
+        }],
+        system_prompt: None,
+        conversation_id: None,
+        request_id: Some(request_id),
+        temperature: Some(snapshot.temperature),
+        max_tokens: snapshot.max_tokens,
+        enable_tools: false,
+        approval_session_id: None,
+        skill_id: Some(crate::storage::config::TRANSLATE_SKILL_ID.to_owned()),
     };
+    validate_request(&request)?;
+    start_temporary(
+        app.clone(),
+        &app.state(),
+        &app.state(),
+        snapshot,
+        request,
+        Some(cancellation),
+    )
+}
 
-    // 2) 密钥只在 Rust 侧出现，且不会进入任何日志或错误消息。
-    let api_key = secrets::get_api_key(&provider.id).map_err(AppError::secret)?;
-    let api_key = api_key.unwrap_or_default();
-    if api_key.is_empty() && !is_keyless_provider(&provider) {
-        return Err(AppError::new(
-            code::UNAUTHORIZED,
-            format!(
-                "{} 还没有配置 API Key，请到「设置 → 模型」里填写",
-                provider.name
-            ),
-        ));
+fn start_temporary(
+    app: AppHandle,
+    state: &AppState,
+    db: &Database,
+    snapshot: AppConfig,
+    request: ChatSendRequest,
+    translation: Option<tokio_util::sync::CancellationToken>,
+) -> AppResult<String> {
+    let mut task = PreparedChat::new(&snapshot, request)?;
+    if translation.is_some() {
+        task.translation = true;
+        task.request.system_prompt = task.skill.as_ref().map(|skill| skill.prompt.clone());
     }
-
-    let url = openai::chat_completions_url(&provider.base_url)?;
-    let request_id = request
+    if let Some(query) = task
+        .request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+    {
+        task.prepare_memory(db, &query, &state.logs);
+    }
+    let request_id = task
+        .request
         .request_id
         .clone()
-        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| new_id("req_"));
+    let registration = if let Some(cancellation) = translation {
+        state.register_task(&request_id, None, cancellation, false)?
+    } else {
+        state.register_cancellation(&request_id, None)?
+    };
+    launch_chat(
+        app,
+        state,
+        db,
+        task,
+        registration,
+        request_id.clone(),
+        None,
+        None,
+    );
+    Ok(request_id)
+}
 
-    // 3) 注册取消令牌，并把异步任务需要的所有东西 clone 出来。
-    let token = state.register_cancellation(&request_id);
-    let client = state.client();
-    let cancellations = state.cancellations.clone();
-    let tool_approvals = state.tool_approvals.clone();
-    let session_tool_approvals = state.session_tool_approvals.clone();
-    // `State<'_, Database>` / `State<'_, ConfigStore>` 是借用，不能 move 进
-    // spawn；`inner()` 拿到真正的值，再 clone 出 `Arc` 的副本。
-    let db = db.inner().clone();
-    let config_store = config.inner().clone();
+struct PreparedChat {
+    request: ChatSendRequest,
+    provider: ProviderConfig,
+    api_key: String,
+    url: String,
+    model: String,
+    snapshot: AppConfig,
+    skill: Option<Skill>,
+    translation: bool,
+    tools: Option<prepared_tools::PreparedTools>,
+    memory_ids: Vec<String>,
+}
 
-    let mut request = request;
-    request.system_prompt = effective_system_prompt;
-
-    let rid = request_id.clone();
-    let cleanup_id = rid.clone();
-    let task_token = token.clone();
-    let context_budget = config.read(|c| c.context_budget_tokens as usize);
-    let logs = state.logs.clone();
-    tauri::async_runtime::spawn(async move {
-        run_stream(
-            app,
-            client,
-            db,
+impl PreparedChat {
+    fn new(config: &AppConfig, mut request: ChatSendRequest) -> AppResult<Self> {
+        let provider = config
+            .provider(&request.provider_id)
+            .cloned()
+            .ok_or_else(|| AppError::invalid("服务商已失效，请重新选择模型"))?;
+        let model = if request.model_key.trim().is_empty() {
+            provider
+                .models
+                .first()
+                .map(|model| model.key.clone())
+                .ok_or_else(|| AppError::invalid("该服务商还没有可用模型"))?
+        } else {
+            request.model_key.clone()
+        };
+        if !provider.models.iter().any(|entry| entry.key == model) {
+            return Err(AppError::invalid("模型已失效，请重新选择模型"));
+        }
+        let skill = config
+            .skills
+            .iter()
+            .find(|skill| Some(&skill.id) == request.skill_id.as_ref())
+            .cloned();
+        let mut prompt = resolve_system_prompt(config, &request);
+        if let Some(skill) = &skill {
+            prompt = append_system_block(prompt, &skill.prompt);
+        }
+        request.system_prompt = prompt;
+        let api_key = secrets::get_api_key(&provider.id)
+            .map_err(AppError::secret)?
+            .unwrap_or_default();
+        if api_key.is_empty() && !is_keyless_provider(&provider) {
+            return Err(AppError::new(
+                code::UNAUTHORIZED,
+                format!("{} 还没有配置 API Key", provider.name),
+            ));
+        }
+        let url = openai::chat_completions_url(&provider.base_url)?;
+        Ok(Self {
             request,
             provider,
             api_key,
             url,
             model,
-            rid,
-            task_token,
-            context_budget,
+            snapshot: config.clone(),
+            skill,
+            translation: false,
+            tools: None,
+            memory_ids: Vec::new(),
+        })
+    }
+
+    fn prepare_memory(&mut self, db: &Database, query: &str, logs: &crate::diagnostics::LogBuffer) {
+        if self.translation
+            || !self.snapshot.memory_enabled
+            || !skill_allows_capability(self.skill.as_ref(), "remember")
+        {
+            return;
+        }
+        match db.memory_relevant(query, crate::memory::INJECT_LIMIT) {
+            Ok(memories) if !memories.is_empty() => {
+                self.request.system_prompt = append_system_block(
+                    self.request.system_prompt.take(),
+                    &crate::memory::prompt_block(&memories),
+                );
+                self.memory_ids = memories.into_iter().map(|memory| memory.id).collect();
+            }
+            Ok(_) => {}
+            Err(error) => logs.record("memory", format!("检索记忆失败：{error}")),
+        }
+    }
+
+    fn overhead(&self) -> usize {
+        self.request
+            .system_prompt
+            .as_deref()
+            .map_or(0, context::estimate_tokens)
+            + self.tools.as_ref().map_or(0, |tools| tools.token_cost)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_chat(
+    app: AppHandle,
+    state: &AppState,
+    db: &Database,
+    mut prepared: PreparedChat,
+    registration: crate::state::TaskRegistration,
+    request_id: String,
+    turn: Option<AcceptedTurn>,
+    access: Option<HistoryAccess>,
+) {
+    let client = state.client();
+    let tool_approvals = state.tool_approvals.clone();
+    let session_tool_approvals = state.session_tool_approvals.clone();
+    let db = db.clone();
+    let logs = state.logs.clone();
+    let slot = state.scheduler.enqueue();
+    let mut emitter = EventEmitter::new(app.clone());
+    if prepared.translation {
+        emitter.target = "selection";
+    }
+    emitter.emit(ChatEvent::Queued {
+        request_id: request_id.clone(),
+    });
+    tauri::async_runtime::spawn(async move {
+        let token = registration.token.clone();
+        let slot = slot.start(&token).await;
+        let startup = if slot.is_none() {
+            Err(AppError::new(code::CANCELLED, "已取消排队任务"))
+        } else if let Some(turn) = &turn {
+            db.turn_context(turn, false)
+                .map(|messages| prepared.request.messages = messages)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = startup {
+            let error = finalize_start_failure(&db, turn.as_ref(), error);
+            drop(access);
+            drop(registration);
+            emitter.emit(terminal_event(&request_id, Err(error)));
+            return;
+        }
+        registration.mark_running();
+        let config = app.state::<ConfigStore>().inner().clone();
+        run_stream(
+            app,
+            client,
+            db,
+            prepared,
+            request_id,
+            token,
             tool_approvals,
             session_tool_approvals,
-            config_store,
+            config,
             logs,
+            emitter,
+            turn,
+            access,
+            registration,
         )
         .await;
-        // 任务无论怎么结束都要把令牌摘掉，否则 map 会一直涨。
-        cancellations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&cleanup_id);
     });
+}
 
-    Ok(request_id)
+pub(super) fn finalize_start_failure(
+    db: &Database,
+    turn: Option<&AcceptedTurn>,
+    error: AppError,
+) -> AppError {
+    let Some(turn) = turn else { return error };
+    let cancelled = error.code == code::CANCELLED;
+    let result = db.finalize_turn(
+        turn,
+        AdmittedOutput {
+            content: "",
+            reasoning: None,
+            input_tokens: None,
+            output_tokens: None,
+            images: &[],
+            status: if cancelled {
+                MessageStatus::Cancelled
+            } else {
+                MessageStatus::Error
+            },
+            error: (!cancelled).then_some(&error),
+        },
+    );
+    result.err().unwrap_or(error)
 }
 
 /// 取消一次正在跑的生成。
@@ -317,42 +457,83 @@ async fn run_stream(
     app: AppHandle,
     client: reqwest::Client,
     db: Database,
-    request: ChatSendRequest,
-    provider: ProviderConfig,
-    api_key: String,
-    url: String,
-    model: String,
+    prepared: PreparedChat,
     request_id: String,
     token: tokio_util::sync::CancellationToken,
-    context_budget: usize,
     tool_approvals: PendingToolApprovals,
     session_tool_approvals: SessionToolApprovals,
     config: ConfigStore,
     logs: crate::diagnostics::LogBuffer,
+    emitter: EventEmitter,
+    accepted: Option<AcceptedTurn>,
+    access: Option<HistoryAccess>,
+    registration: crate::state::TaskRegistration,
 ) {
-    let emitter = EventEmitter::new(app);
-
     // Start 必须在发请求之前发出去，前端才能立刻进入「生成中」状态。
     emitter.emit(ChatEvent::Start {
         request_id: request_id.clone(),
     });
 
-    // 上下文预算：前端每次都把整个会话历史发过来，聊久了必然装不下。
-    //
-    // 先看看这个会话有没有滚动摘要：有的话，被摘要覆盖过的那段原文就不再
-    // 逐条发送，改用摘要代替 —— 比直接丢掉温和得多。
-    //
-    // 注意第三个参数是**消息 id**而不是条数：按条数切会在「前端过滤了空消息」
-    // 或「用户删过消息」时错位，把用户刚问的那句话当成已覆盖而丢掉。
-    let (summary_text, _summary_count, summary_covered_id) =
-        load_summary(&db, request.conversation_id.as_deref());
-    let fitted = context::fit_context_with_summary(
-        &request.messages,
-        &summary_text,
-        summary_covered_id.as_deref(),
-        request.system_prompt.as_deref(),
-        context_budget,
-    );
+    let overhead = prepared.overhead();
+    let PreparedChat {
+        request,
+        provider,
+        api_key,
+        url,
+        model,
+        snapshot,
+        memory_ids,
+        tools: prepared_tools,
+        ..
+    } = prepared;
+    let context_budget = snapshot.context_budget_tokens as usize;
+    if !memory_ids.is_empty() {
+        if let Err(error) = db.memory_mark_used(&memory_ids) {
+            logs.record("memory", format!("记录记忆使用失败：{error}"));
+        }
+    }
+    let tools = prepared_tools.as_ref().map(|tooling| &tooling.schema);
+    let fitted = if let Some(turn) = &accepted {
+        let context = history_context::HistoryContext {
+            db: &db,
+            client: &client,
+            url: &url,
+            api_key: &api_key,
+            model: &model,
+            token: &token,
+            emitter: &emitter,
+            request_id: &request_id,
+            budget: context_budget,
+            overhead,
+            logs: &logs,
+        };
+        context.fit(turn, &request.messages).await
+    } else if overhead
+        + request
+            .messages
+            .iter()
+            .map(context::estimate_message_tokens)
+            .sum::<usize>()
+        > context_budget
+    {
+        Err(AppError::invalid("输入超出模型预算"))
+    } else {
+        Ok(context::fit_context(
+            &request.messages,
+            request.system_prompt.as_deref(),
+            context_budget,
+        ))
+    };
+    let fitted = match fitted {
+        Ok(fitted) => fitted,
+        Err(error) => {
+            let error = finalize_start_failure(&db, accepted.as_ref(), error);
+            drop(access);
+            drop(registration);
+            emitter.emit(terminal_event(&request_id, Err(error)));
+            return;
+        }
+    };
     if fitted.was_trimmed() || fitted.summarized > 0 {
         emitter.emit(ChatEvent::ContextTrimmed {
             request_id: request_id.clone(),
@@ -361,80 +542,8 @@ async fn run_stream(
             estimated_tokens: fitted.estimated_tokens,
         });
     }
-
-    // agent 循环的消息历史：从裁剪后的历史出发，逐步追加 assistant / tool 消息。
+    let estimated_input = fitted.estimated_tokens;
     let mut history = fitted.messages;
-    // 裁剪之后再补图片：被裁掉的消息不必去查图。
-    attach_images(&db, &mut history);
-
-    // 联网搜索没配端点，就**不下发**这个工具 —— 模型看不到就不会去调。
-    let search_endpoint = config
-        .read(|c| c.web_search_endpoint.clone())
-        .filter(|value| !value.trim().is_empty());
-    // 联网工具不复用共享客户端（要逐跳钉死 IP），所以代理得单独传给它们，
-    // 否则「聊天走代理、抓网页直连」——在必须走代理的网络里工具全废。
-    let proxy_url = config
-        .read(|c| c.proxy_url.clone())
-        .filter(|value| !value.trim().is_empty());
-    // 知识库为空时不下发检索工具：模型看不到就不会去调一个必然空手而归的工具。
-    // 这里每次请求都查一次 COUNT —— 单表计数，代价可以忽略。
-    let kb_available = db.kb_document_count().unwrap_or(0) > 0;
-    let memory_enabled = config.read(|c| c.memory_enabled);
-    // 技能点了名就按它的白名单来（`None` = 不干预）。
-    //
-    // 这里要重新解析一次技能（系统提示词那次在 `chat_send` 里）：两处需要的
-    // 东西不同 —— 那边要 `prompt`，这边要 `tools`。技能本身很小（一条字符串
-    // 加几个工具名），多读一次配置比把 `Skill` 一路传进来更简单，也更难写错。
-    //
-    // 注意白名单**只收窄不放开**：`web_search` 没配端点时它本来就不在清单里，
-    // 技能点名也不会凭空出现（否则模型会去调一个必然失败的工具）。
-    let skill = request
-        .skill_id
-        .as_deref()
-        .and_then(|id| config.read(|cfg| cfg.skills.iter().find(|s| s.id == id).cloned()));
-    let tool_whitelist = skill
-        .as_ref()
-        .filter(|s| s.restricts_tools())
-        .map(|s| s.tools.clone());
-    // MCP：把上次扫描发现的工具并进清单。**没扫描过就是空的**，绝不在这里
-    // 现拉子进程 —— 那会让「发一条消息」可能等上几十秒（npx 首次要下载包）。
-    let mcp_manager = crate::commands::mcp::shared_manager(&logs);
-    let mcp_defs: Vec<registry::ToolDefinition> = mcp_manager
-        .cached_tools()
-        .await
-        .iter()
-        .map(|tool| {
-            // 标签用服务端 id：界面上显示的是用户起的名字，这里够用且不用再查一次配置
-            let server = crate::mcp::protocol::split_tool_name(&tool.name)
-                .map(|(server, _)| server.to_string())
-                .unwrap_or_default();
-            registry::mcp_tool_definition(tool, &server)
-        })
-        .collect();
-    let tools = request.enable_tools.then(|| {
-        registry::to_openai_tools_with_extra(
-            registry::ToolAvailability {
-                web_search: search_endpoint.is_some(),
-                knowledge_base: kb_available,
-                memory: memory_enabled,
-            },
-            &mcp_defs,
-            tool_whitelist.as_deref(),
-        )
-    });
-    let tool_ctx = registry::ToolContext {
-        search_endpoint: search_endpoint.clone(),
-        proxy_url,
-        // 库里没文档就不给句柄：与「不下发工具」保持一致，
-        // 免得出现「工具列表里没有、但直接调用却能跑」的不一致状态。
-        knowledge_base: kb_available.then(|| db.clone()),
-        memory: memory_enabled.then(|| db.clone()),
-        // MCP 工具的入口：执行时要靠它找到服务端会话
-        mcp: Some(mcp_manager.clone()),
-        // 执行时也拦一道：模型可以凭名字硬调一个没下发的工具，
-        // 而「纯离线总结」被硬调一次 web_search 就意味着数据发出去了。
-        allowed: tool_whitelist.clone(),
-    };
 
     // 数据流防泄漏：任何「读本地敏感数据」的工具成功执行过之后置位；
     // 下一轮把上下文发给模型服务商前，必须让用户再确认一次。
@@ -465,13 +574,37 @@ async fn run_stream(
             break;
         }
 
+        let estimated = overhead
+            + history
+                .iter()
+                .map(|message| {
+                    context::estimate_message_tokens(message)
+                        + message.tool_calls.as_ref().map_or(0, |calls| {
+                            calls
+                                .iter()
+                                .map(|call| {
+                                    context::estimate_tokens(&call.arguments)
+                                        + context::estimate_tokens(&call.name)
+                                        + 8
+                                })
+                                .sum()
+                        })
+                })
+                .sum::<usize>();
+        if estimated > context_budget {
+            terminal_error = Some(AppError::invalid(
+                "上下文超出模型预算，缩短问题或工具输出后重试",
+            ));
+            break;
+        }
+
         let body = openai::build_stream_body(
             &model,
             &history,
             request.system_prompt.as_deref(),
             request.temperature,
             request.max_tokens,
-            tools.as_ref(),
+            tools,
         );
 
         let response =
@@ -491,7 +624,7 @@ async fn run_stream(
         // 累积 + 判断这一轮的去向。**顺序固化在 `absorb` 里面**：
         // 取消 / 出错也必须先收下已经吐出来的内容再跳出，
         // 否则「停止」之后那半截回答不会落库（详见 `absorb` 的注释）。
-        match turn.absorb(&outcome) {
+        let tooling = match turn.absorb(&outcome) {
             RoundFlow::Cancelled => {
                 cancelled = true;
                 break;
@@ -505,8 +638,17 @@ async fn run_stream(
                 completed = true;
                 break;
             }
-            RoundFlow::Tools => {}
-        }
+            RoundFlow::Tools => match prepared_tools.as_ref() {
+                Some(tooling) => tooling,
+                None => {
+                    terminal_error = Some(AppError::new(
+                        code::SERVER,
+                        "模型返回了此请求不允许的工具调用",
+                    ));
+                    break;
+                }
+            },
+        };
 
         // 记录这一轮 assistant 发起的工具调用。
         //
@@ -529,25 +671,7 @@ async fn run_stream(
                 break;
             }
 
-            // MCP 工具**不在静态清单里**（它们是运行时扫描出来的），所以
-            // `registry::find` 找不到 —— 早先这里直接报「未知工具」，
-            // 真机验证时模型明明调用了 mcp__…__echo，界面上却是「✗ 未知工具」。
-            // 这里补一段：MCP 名字去管理器的缓存里找。
-            let resolved = match registry::find(&call.name) {
-                Some(tool) => Some(tool),
-                None if crate::mcp::protocol::is_mcp_tool(&call.name) => mcp_manager
-                    .cached_tools()
-                    .await
-                    .iter()
-                    .map(|item| {
-                        let server = crate::mcp::protocol::split_tool_name(&item.name)
-                            .map(|(server, _)| server.to_string())
-                            .unwrap_or_default();
-                        registry::mcp_tool_definition(item, &server)
-                    })
-                    .find(|definition| definition.name == call.name),
-                None => None,
-            };
+            let resolved = tooling.find(&call.name);
             let Some(tool) = resolved else {
                 emitter.emit(ChatEvent::ToolError {
                     request_id: request_id.clone(),
@@ -610,7 +734,7 @@ async fn run_stream(
                     cancelled = true;
                     break;
                 }
-                result = registry::execute(&call.name, &args, &tool_ctx) => result,
+                result = registry::execute(&call.name, &args, &tooling.context) => result,
             };
 
             let clipped = clip_tool_result(&result.content);
@@ -658,46 +782,54 @@ async fn run_stream(
         ));
     }
 
-    // 组装一个 StreamOutcome 复用落库逻辑（工具循环的产出同样走这一套）。
-    let outcome = StreamOutcome {
-        content: turn.content,
-        reasoning: turn.reasoning,
-        finish_reason: turn.finish_reason.clone(),
-        usage: turn.usage,
-        cancelled,
-        error: terminal_error.clone(),
-        tool_calls: Vec::new(),
-    };
-
-    // 落库要在发终态事件**之前**：前端收到 Finish 时去刷新会话列表，
-    // 那时历史必须已经写好了。
-    if let Some(conversation_id) = request.conversation_id.as_deref() {
-        // `terminal_error` 里也包含「用户拒绝把本地数据发给服务商」——它的 code
-        // 是 CANCELLED，终端事件发的也是 `Cancelled`。落库必须跟它一致：
-        // 否则气泡先显示「已停止生成」，结算回读数据库后又变成一个红色错误条，
-        // 同一个动作冒出两种终态。
+    if let Some(accepted) = &accepted {
         let status = match terminal_error.as_ref() {
-            Some(e) if e.code == code::CANCELLED => MessageStatus::Cancelled,
+            Some(error) if error.code == code::CANCELLED => MessageStatus::Cancelled,
             Some(_) => MessageStatus::Error,
             None if cancelled => MessageStatus::Cancelled,
             None => MessageStatus::Ok,
         };
-        persist_turn(
-            &db,
-            conversation_id,
-            &outcome,
-            &provider.id,
-            &model,
-            &request,
-            status,
-            terminal_error.as_ref(),
-        );
+        if let Err(error) = db.finalize_turn(
+            accepted,
+            AdmittedOutput {
+                content: &turn.content,
+                reasoning: (!turn.reasoning.is_empty()).then_some(&turn.reasoning),
+                input_tokens: turn
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.input_tokens)
+                    .map(|v| v as i64),
+                output_tokens: turn
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.output_tokens)
+                    .map(|v| v as i64),
+                images: &[],
+                status,
+                error: terminal_error
+                    .as_ref()
+                    .filter(|error| error.code != code::CANCELLED),
+            },
+        ) {
+            terminal_error = Some(error);
+        }
     }
 
-    // 终态发完之后再做摘要。先在这里定下「这轮是否成功」—— 下面 `match`
-    // 会把 `terminal_error` move 走，之后就问不出来了。
-    let succeeded = terminal_error.is_none() && !cancelled;
-
+    drop(access);
+    drop(registration);
+    let background = if terminal_error.is_none()
+        && !cancelled
+        && !token.is_cancelled()
+        && (estimated_input + context::estimate_tokens(&turn.content)) * 10 >= context_budget * 9
+    {
+        accepted.and_then(|turn| {
+            db.summary_snapshot(&turn.conversation_id)
+                .ok()
+                .map(|summary| (turn, summary.revision))
+        })
+    } else {
+        None
+    };
     let terminal = match terminal_error {
         Some(e) => {
             // 记一条诊断日志。放在这里而不是错误产生的地方：无论错误来自建连、
@@ -716,157 +848,18 @@ async fn run_stream(
         },
     };
     emitter.emit(terminal);
-
-    // 只有这一轮真的成功了才值得压缩。这一步要额外发一次 API 请求，所以放在
-    // 终态之后 —— 不能拖慢用户看到回答结束的那一刻。
-    if succeeded {
-        if let Some(conversation_id) = request.conversation_id.as_deref() {
-            maybe_summarize(
-                &db,
-                &client,
-                &url,
-                &api_key,
-                &model,
-                conversation_id,
-                &emitter,
-                &request_id,
-                &token,
-            )
-            .await;
-        }
-    }
-}
-
-/// 读取会话的滚动摘要：`(摘要正文, 已覆盖条数, 覆盖到的最后一条消息 id)`。
-///
-/// 条数只用于界面展示（「较早的 N 条已压缩」）；**切上下文靠的是那个 id** ——
-/// 条数是数据库行数，与前端发来的数组并不等长，用位置切会把用户的提问切掉。
-///
-/// 读不到（会话刚建 / 查询失败）就当作「没有摘要」，绝不让它影响主流程。
-fn load_summary(db: &Database, conversation_id: Option<&str>) -> (String, usize, Option<String>) {
-    let Some(id) = conversation_id else {
-        return (String::new(), 0, None);
-    };
-    match db.get_conversation(id) {
-        Ok(Some(conversation)) => (
-            conversation.summary,
-            conversation.summary_message_count.max(0) as usize,
-            conversation.summary_covered_message_id,
-        ),
-        _ => (String::new(), 0, None),
-    }
-}
-
-/// 会话变长之后，把最早的一段历史压成滚动摘要（失败不打扰用户）。
-///
-/// 「失败不打扰」是刻意的：摘要是**锦上添花**的优化，它挂了不该让一次
-/// 已经成功的问答看起来像出了问题。所以这里只 `eprintln`，不发 Error 事件。
-#[allow(clippy::too_many_arguments)]
-async fn maybe_summarize(
-    db: &Database,
-    client: &reqwest::Client,
-    url: &str,
-    api_key: &str,
-    model: &str,
-    conversation_id: &str,
-    emitter: &EventEmitter,
-    request_id: &str,
-    token: &tokio_util::sync::CancellationToken,
-) {
-    // 只取「角色 + 正文 + 有没有图」，**不读图片字节** —— 摘要用不上它们，
-    // 而一个带图的长会话能轻松到几十 MB。
-    let Ok(texts) = db.message_texts(conversation_id) else {
-        return;
-    };
-    let (previous, covered, _) = load_summary(db, Some(conversation_id));
-
-    // 先把「给摘要看的正文」摊平：只发图不写字的消息留一句痕迹，
-    // 否则 `build_summary_messages` 会因为正文为空把它整条跳过，
-    // 摘要里就完全看不出「用户当时给过一张图」。
-    let contents: Vec<String> = texts
-        .iter()
-        .map(|m| {
-            if m.content.trim().is_empty() && m.has_images {
-                "（发了一张图片）".to_string()
-            } else {
-                m.content.clone()
-            }
-        })
-        .collect();
-
-    let roles: Vec<&str> = texts.iter().map(|m| m.role.as_str()).collect();
-    let Some(planned) = summary::plan_summary(&roles, covered) else {
-        return;
-    };
-    // 再把区间收缩到「提示词装得下」：不收缩的话，一个贴过超长文档的会话
-    // 会构造出永远失败的摘要请求，每轮白烧一次 API 调用，进度还永不前进。
-    let Some(range) = summary::shrink_to_budget(
-        &roles,
-        &contents,
-        planned,
-        summary::MAX_SUMMARY_INPUT_TOKENS,
-    ) else {
-        return;
-    };
-
-    // 把这次折叠的「边界消息 id」记下来：下一轮切上下文靠它定位，
-    // 而不是靠条数（条数是行数，和前端发来的数组并不等长）。
-    let Some(boundary_id) = summary::covered_message_id(&texts, &range) else {
-        // 区间里一条有内容的都没有，没有摘要的价值。
-        return;
-    };
-
-    // 落库的消息只有 user / assistant 两种角色，直接转成请求消息即可。
-    let slice: Vec<ChatMessage> = (range.start..range.end)
-        .filter_map(|index| {
-            Some(ChatMessage {
-                role: texts.get(index)?.role.clone(),
-                content: contents.get(index)?.clone(),
-                ..Default::default()
-            })
-        })
-        .collect();
-
-    let messages = summary::build_summary_messages(&previous, &slice);
-    let body = openai::build_completion_body(model, &messages, None, Some(SUMMARY_MAX_TOKENS));
-
-    let text = tokio::select! {
-        _ = token.cancelled() => return,
-        result = complete::complete_once(
+    if let Some((accepted, revision)) = background {
+        history_context::BackgroundSummary {
             client,
+            db,
             url,
             api_key,
-            &body,
-            Duration::from_secs(SUMMARY_TIMEOUT_SECS),
-        ) => match result {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("生成滚动摘要失败（不影响本轮回答）：{}", e.message);
-                return;
-            }
-        },
-    };
-
-    let cleaned = summary::clean_summary(&text);
-    if cleaned.is_empty() {
-        return;
+            model,
+            budget: context_budget,
+            overhead,
+        }
+        .schedule(&app, accepted, revision);
     }
-    if let Err(e) = db.set_conversation_summary(
-        conversation_id,
-        &cleaned,
-        range.end as i64,
-        Some(boundary_id.as_str()),
-    ) {
-        eprintln!("写入滚动摘要失败：{e}");
-        return;
-    }
-
-    emitter.emit(ChatEvent::SummaryUpdated {
-        request_id: request_id.to_string(),
-        conversation_id: conversation_id.to_string(),
-        summary: cleaned,
-        covered_messages: range.end,
-    });
 }
 
 /// 截断过长的工具结果，并留下明确的截断标记。
@@ -1070,7 +1063,7 @@ fn summarize_arguments(arguments: &str) -> String {
     out
 }
 
-fn terminal_event(request_id: &str, result: Result<(), AppError>) -> ChatEvent {
+pub(super) fn terminal_event(request_id: &str, result: Result<(), AppError>) -> ChatEvent {
     match result {
         Ok(()) => ChatEvent::Finish {
             request_id: request_id.to_string(),
@@ -1088,104 +1081,28 @@ fn terminal_event(request_id: &str, result: Result<(), AppError>) -> ChatEvent {
     }
 }
 
-/// 把这一轮问答写进历史：助手消息 + 首次自动命名 + 顶起 `updated_at`。
-///
-/// 失败与取消**也落库**：失败消息是「重试」的锚点，取消的半截回答用户已经
-/// 看到了。唯一不落库的情形是「没生成任何正文」的成功/取消轮 —— 留一条空
-/// 气泡没有任何意义。
-#[allow(clippy::too_many_arguments)]
-fn persist_turn(
-    db: &Database,
-    conversation_id: &str,
-    outcome: &StreamOutcome,
-    provider_id: &str,
-    model: &str,
-    request: &ChatSendRequest,
-    status: MessageStatus,
-    error: Option<&AppError>,
-) {
-    // 空正文的 ok / cancelled 轮不落库；error 轮即使空正文也要落（失败记录）。
-    let has_content = outcome.has_content();
-    if !has_content && status != MessageStatus::Error {
-        return;
-    }
-
-    let input = outcome
-        .usage
-        .as_ref()
-        .and_then(|u| u.input_tokens)
-        .map(|v| v as i64);
-    let output = outcome
-        .usage
-        .as_ref()
-        .and_then(|u| u.output_tokens)
-        .map(|v| v as i64);
-
-    if let Err(e) = db.append_assistant_turn(
-        conversation_id,
-        &outcome.content,
-        (!outcome.reasoning.is_empty()).then_some(outcome.reasoning.as_str()),
-        provider_id,
-        model,
-        input,
-        output,
-        status,
-        error,
-    ) {
-        eprintln!("写入助手消息失败：{e}");
-        return;
-    }
-
-    // 首次对话自动用用户的第一句话给会话命名，省得列表里全是「新对话」。
-    auto_title(db, conversation_id, request);
-}
-
-fn auto_title(db: &Database, conversation_id: &str, request: &ChatSendRequest) {
-    let Ok(Some(conv)) = db.get_conversation(conversation_id) else {
-        return;
-    };
-    if conv.title != DEFAULT_CONVERSATION_TITLE {
-        return;
-    }
-    let Some(first_user) = request.messages.iter().find(|m| m.role == "user") else {
-        return;
-    };
-
-    const MAX_TITLE_CHARS: usize = 24;
-    let trimmed = first_user.content.trim();
-    let mut title: String = trimmed.chars().take(MAX_TITLE_CHARS).collect();
-    if trimmed.chars().count() > MAX_TITLE_CHARS {
-        title.push('…');
-    }
-    if !title.is_empty() {
-        let _ = db.rename_conversation(conversation_id, &title);
-    }
-}
-
-// ------------------------------------------------------------------ 辅助
-
-/// 把事件按序号发到前端通道。
-///
-/// `seq` 让前端能去重、发现空洞；IPC 通道在高并发下并不保证绝对有序。
-struct EventEmitter {
+pub(super) struct EventEmitter {
+    target: &'static str,
     app: AppHandle,
     seq: AtomicU64,
 }
 
 impl EventEmitter {
-    fn new(app: AppHandle) -> Self {
+    pub(super) fn new(app: AppHandle) -> Self {
         Self {
+            target: "main",
             app,
             seq: AtomicU64::new(0),
         }
     }
 
-    fn emit(&self, event: ChatEvent) {
+    pub(super) fn emit(&self, event: ChatEvent) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = self
-            .app
-            .emit(EVENT_CHANNEL, SequencedChatEvent { seq, event })
-        {
+        if let Err(e) = self.app.emit_to(
+            self.target,
+            EVENT_CHANNEL,
+            SequencedChatEvent { seq, event },
+        ) {
             eprintln!("向前端推送事件失败：{e}");
         }
     }

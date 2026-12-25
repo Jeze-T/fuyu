@@ -24,30 +24,16 @@ export default function App() {
     document.documentElement.dataset.phase = phase;
   }, [phase]);
 
-  // 失焦自动隐藏。
-  //
-  // 三个例外：
-  // 1. 刚被程序化唤出（blurGuardUntil）；
-  // 2. 设置面板开着 —— 用户很可能要去浏览器里复制 API Key，这时候把窗口
-  //    藏起来会让人根本没法把 Key 粘进来；
-  // 3. 用户自己关掉了这个选项。
+  // 主窗口所有页面使用同一份失焦策略。
   useEffect(() => {
-    // 配置还没回来之前**不要**注册这个监听。
-    //
-    // 为什么：`config` 为 null 时上面只能按默认值取 `true`，于是「用户明明
-    // 关掉了失焦自动隐藏」在启动的头一两百毫秒里仍然生效 —— 窗口刚被
-    // `show_window` 显示出来，一次失焦就把它藏了。症状是「窗口一闪就没了」，
-    // 而且**只在启动瞬间偶发**，靠手工几乎复现不了（这个 bug 就是实测时
-    // 观察到「启动后窗口不可见」才顺出来的）。
     if (!configLoaded || !hideOnBlur) return;
 
     let timer = 0;
     const onBlur = () => {
       if (Date.now() < useUi.getState().blurGuardUntil) return;
-      if (useUi.getState().settingsOpen) return;
+      window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (useUi.getState().settingsOpen) return;
-        void api.hideWindow();
+        if (!document.hasFocus()) void api.hideWindowOnBlur();
       }, 180);
     };
     const onFocus = () => window.clearTimeout(timer);
@@ -98,7 +84,7 @@ export default function App() {
       <TitleBar />
       <Toasts />
       <div className="app-body">
-        {expanded && !sidebarHidden ? <Sidebar /> : null}
+        {!sidebarHidden ? <Sidebar /> : null}
         <main className="app-main">
           <MessageList />
           <Composer />

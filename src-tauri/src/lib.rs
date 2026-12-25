@@ -13,6 +13,7 @@ mod commands;
 mod diagnostics;
 mod documents;
 mod errors;
+mod generation;
 mod kb;
 mod mcp;
 mod memory;
@@ -27,6 +28,104 @@ mod window;
 use tauri::Manager;
 
 pub fn run() {
+    let invoke_handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        // ---- 对话
+        commands::chat::chat_send,
+        commands::chat::submit::chat_submit,
+        commands::chat::submit::chat_admission,
+        commands::chat::submit::chat_task_state,
+        commands::chat::chat_cancel,
+        commands::chat::chat_approve_tool,
+        commands::chat::test_provider,
+        // ---- 剪贴板
+        commands::clipboard::copy_to_clipboard,
+        // ---- 备份
+        commands::backup::export_history,
+        commands::backup::import_history,
+        // ---- 诊断与数据管理
+        commands::diagnostics::diagnostics,
+        commands::diagnostics::clear_logs,
+        commands::diagnostics::reset_settings,
+        commands::diagnostics::delete_all_api_keys,
+        // ---- 开机自启
+        commands::autostart::set_autostart,
+        commands::autostart::autostart_status,
+        commands::autostart::started_minimized,
+        // ---- 用量与费用
+        commands::usage::usage_report,
+        // ---- MCP 客户端
+        commands::mcp::mcp_status,
+        commands::mcp::mcp_shutdown,
+        // ---- 检查更新
+        commands::update::check_update,
+        commands::update::open_update_page,
+        // ---- 文生图
+        // ---- 一问多答
+        commands::compare::adopt_answer,
+        // ---- 长期记忆
+        commands::memory::memory_list,
+        commands::memory::memory_stats,
+        commands::memory::memory_add,
+        commands::memory::memory_delete,
+        commands::memory::memory_relevant,
+        // ---- 本地知识库
+        commands::kb::kb_list,
+        commands::kb::kb_stats,
+        commands::kb::kb_add_text,
+        commands::kb::kb_add_document,
+        commands::kb::kb_delete,
+        commands::kb::kb_search,
+        // ---- 文档解析
+        commands::documents::extract_document,
+        // ---- 设置
+        commands::settings::app_info,
+        commands::settings::get_config,
+        commands::settings::update_settings,
+        commands::settings::apply_proxy,
+        // ---- 服务商与模型
+        commands::providers::get_providers_state,
+        commands::providers::upsert_provider,
+        commands::providers::delete_provider,
+        commands::providers::add_models,
+        commands::providers::remove_model,
+        commands::providers::set_default_model,
+        commands::providers::set_model_favorite,
+        commands::providers::set_api_key,
+        commands::providers::fetch_models,
+        // ---- 历史
+        commands::history::list_conversations,
+        commands::history::get_conversation,
+        commands::history::get_conversation_metadata,
+        commands::history::create_conversation,
+        commands::history::new_conversation_id,
+        commands::history::rename_conversation,
+        commands::history::set_conversation_pinned,
+        commands::history::set_conversation_role,
+        commands::history::set_conversation_model,
+        commands::history::delete_conversation,
+        commands::history::clear_all_history,
+        commands::history::save_user_message,
+        commands::history::update_message,
+        commands::history::delete_message,
+        commands::history::messages_before,
+        commands::history::search_messages,
+        commands::history::token_totals,
+        // ---- 窗口
+        commands::window::show_window,
+        commands::window::hide_window,
+        commands::window::hide_window_on_blur,
+        commands::window::finish_hide,
+        commands::window::toggle_window,
+        commands::window::set_window_mode,
+        commands::window::save_window_position,
+        commands::window::get_shortcut,
+        commands::window::set_shortcut,
+        commands::window::set_quick_action_shortcut,
+        commands::window::reapply_shortcuts,
+        window::selection::selection_ready,
+        window::selection::selection_dismiss,
+        window::selection::selection_action,
+    ];
     tauri::Builder::default()
         // 第二次启动 → 唤起已有窗口，而不是起第二个进程。
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -42,7 +141,7 @@ pub fn run() {
                         return;
                     }
                     if window::shortcuts::is_quick_action(app, shortcut) {
-                        window::quick_action::trigger(app);
+                        window::selection::trigger(app);
                     } else {
                         window::manager::toggle(app);
                     }
@@ -59,97 +158,21 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .manage(state::AppState::new())
-        .invoke_handler(tauri::generate_handler![
-            // ---- 对话
-            commands::chat::chat_send,
-            commands::chat::chat_cancel,
-            commands::chat::chat_approve_tool,
-            commands::chat::test_provider,
-            // ---- 剪贴板
-            commands::clipboard::copy_to_clipboard,
-            // ---- 备份
-            commands::backup::export_history,
-            commands::backup::import_history,
-            // ---- 诊断与数据管理
-            commands::diagnostics::diagnostics,
-            commands::diagnostics::clear_logs,
-            commands::diagnostics::reset_settings,
-            commands::diagnostics::delete_all_api_keys,
-            // ---- 开机自启
-            commands::autostart::set_autostart,
-            commands::autostart::autostart_status,
-            commands::autostart::started_minimized,
-            // ---- 用量与费用
-            commands::usage::usage_report,
-            // ---- MCP 客户端
-            commands::mcp::mcp_status,
-            commands::mcp::mcp_shutdown,
-            // ---- 检查更新
-            commands::update::check_update,
-            commands::update::open_update_page,
-            // ---- 文生图
-            commands::image::generate_image,
-            commands::image::append_image_turn,
-            // ---- 一问多答
-            commands::compare::adopt_answer,
-            // ---- 长期记忆
-            commands::memory::memory_list,
-            commands::memory::memory_stats,
-            commands::memory::memory_add,
-            commands::memory::memory_delete,
-            commands::memory::memory_relevant,
-            // ---- 本地知识库
-            commands::kb::kb_list,
-            commands::kb::kb_stats,
-            commands::kb::kb_add_text,
-            commands::kb::kb_add_document,
-            commands::kb::kb_delete,
-            commands::kb::kb_search,
-            // ---- 文档解析
-            commands::documents::extract_document,
-            // ---- 设置
-            commands::settings::app_info,
-            commands::settings::get_config,
-            commands::settings::update_settings,
-            commands::settings::apply_proxy,
-            // ---- 服务商与模型
-            commands::providers::get_providers_state,
-            commands::providers::upsert_provider,
-            commands::providers::delete_provider,
-            commands::providers::add_models,
-            commands::providers::remove_model,
-            commands::providers::set_default_model,
-            commands::providers::set_model_favorite,
-            commands::providers::set_api_key,
-            commands::providers::fetch_models,
-            // ---- 历史
-            commands::history::list_conversations,
-            commands::history::get_conversation,
-            commands::history::create_conversation,
-            commands::history::new_conversation_id,
-            commands::history::rename_conversation,
-            commands::history::set_conversation_pinned,
-            commands::history::set_conversation_role,
-            commands::history::delete_conversation,
-            commands::history::clear_all_history,
-            commands::history::save_user_message,
-            commands::history::update_message,
-            commands::history::delete_message,
-            commands::history::messages_before,
-            commands::history::search_messages,
-            commands::history::token_totals,
-            // ---- 窗口
-            commands::window::show_window,
-            commands::window::hide_window,
-            commands::window::finish_hide,
-            commands::window::toggle_window,
-            commands::window::set_window_mode,
-            commands::window::save_window_position,
-            commands::window::get_shortcut,
-            commands::window::set_shortcut,
-            commands::window::set_quick_action_shortcut,
-            commands::window::reapply_shortcuts,
-        ])
+        .manage(window::selection::Selection::default())
+        .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+            let webview = invoke.message.webview();
+            let command = invoke.message.command();
+            if webview.label() != "main"
+                && !window::selection::allows_command(webview.label(), command)
+            {
+                invoke.resolver.reject(errors::AppError::new(
+                    errors::code::UNAUTHORIZED,
+                    "当前窗口无权执行此操作",
+                ));
+                return true;
+            }
+            invoke_handler(invoke)
+        })
         .setup(|app| {
             // ---- 配置目录（providers.json）
             let config_dir = app
@@ -170,6 +193,9 @@ pub fn run() {
                 config_store.read(|cfg| (cfg.proxy_url.clone(), cfg.use_system_proxy));
             app.state::<state::AppState>()
                 .rebuild_http_client(proxy.as_deref(), use_system_proxy);
+            app.state::<state::AppState>()
+                .scheduler
+                .set_limit(config_store.read(|cfg| cfg.max_concurrent_generations));
             app.manage(config_store);
 
             // ---- 数据目录（SQLite），迁移在 `open` 里完成
@@ -178,20 +204,27 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("无法解析数据目录：{e}"))?;
             // ⚠️ 数据库文件名与凭据管理器里的服务名一样，属于**冻结的身份值**：
-// 改名会让用户已有的会话、记忆、知识库"消失"（文件还在，只是找不到）。
-let db = storage::database::Database::open(&data_dir.join("floatai.db"))
+            // 改名会让用户已有的会话、记忆、知识库"消失"（文件还在，只是找不到）。
+            let db = storage::database::Database::open(&data_dir.join("floatai.db"))
                 .map_err(|e| format!("数据库初始化失败：{e}"))?;
             app.manage(db);
 
             // ---- 托盘与全局快捷键
             window::tray::create(app)?;
             window::shortcuts::register(app)?;
+            if let Err(error) = window::selection::apply_setting(app.handle()) {
+                app.state::<state::AppState>()
+                    .logs
+                    .record("selection", error.message);
+            }
 
             // 去阴影 + 显式要回圆角：入场动效是一个「大水花」从托盘位置
             // 飞到窗口位置，如果留着系统阴影，会先把窗口的真实尺寸暴露出来，
             // 看起来像闪了一下。
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_shadow(false);
+                let config = app.state::<storage::config::ConfigStore>();
+                window.set_always_on_top(config.read(|cfg| cfg.always_on_top))?;
                 #[cfg(target_os = "windows")]
                 window::manager::force_rounded_corners(&window);
             }
@@ -200,5 +233,9 @@ let db = storage::database::Database::open(&data_dir.join("floatai.db"))
         })
         .build(tauri::generate_context!())
         .expect("构建 FloatAI 失败")
-        .run(|_app_handle, _event| {});
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<state::AppState>().cancel_all();
+            }
+        });
 }

@@ -1,3 +1,4 @@
+import { useWindowDrag } from "../lib/window-drag";
 import { useEffect, useRef, useState } from "react";
 import { describeError } from "../lib/errors";
 
@@ -10,7 +11,6 @@ import {
   opacityToPercent,
 } from "../lib/appearance";
 import { sortModels } from "../lib/models";
-import { blankRole } from "../lib/roles";
 import { formatDiagnostics, hasProblems } from "../lib/diagnostics";
 import {
   describeDocument,
@@ -22,7 +22,7 @@ import {
   previewText,
   titleFromFileName,
 } from "../lib/kb";
-import { KNOWN_TOOL_NAMES, toolLabel } from "../lib/tools";
+import { toolLabel } from "../lib/tools";
 import {
   barWidth,
   formatCost,
@@ -35,7 +35,6 @@ import { api } from "../services/api";
 import { useChat } from "../stores/chat";
 import { applyAppearance, previewAppearance, useConfig } from "../stores/config";
 import { useProviders } from "../stores/providers";
-import { blankSkill } from "../lib/skills";
 import {
   blankMcpServer,
   describeMcpStatus,
@@ -56,12 +55,12 @@ import type {
   Memory,
   MemoryStats,
   ProviderView,
-  RolePreset,
-  SkillPreset,
   UpdateCheck,
   UsageReport,
 } from "../types";
 import { CopyButton } from "./CopyButton";
+import { DebouncedTextarea, NumberField, RangeField, TemperatureField } from "./SettingsFields";
+import { RoleEditor, SkillEditor } from "./SettingsPresets";
 
 type Tab = "models" | "appearance" | "general" | "kb" | "data" | "about";
 
@@ -75,13 +74,14 @@ const TABS: { id: Tab; label: string }[] = [
 ];
 
 export function SettingsPanel() {
+  const onDragStart = useWindowDrag();
   const [tab, setTab] = useState<Tab>("models");
   const close = useUi((s) => s.closeSettings);
 
   return (
     <div className="settings-backdrop" onClick={close}>
       <div className="settings-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="settings-head">
+        <div className="settings-head" onMouseDown={onDragStart}>
           <div className="settings-tabs">
             {TABS.map((t) => (
               <button
@@ -567,425 +567,6 @@ function AddModelRow({ providerId }: { providerId: string }) {
   );
 }
 
-/**
- * 卸载时补交「改了但还没落盘」的草稿。
- *
- * 设置面板里好几个字段都是「先改草稿，过一会儿或失焦才提交」。问题是：
- * 切到别的标签页、按 Esc 关掉面板都会**卸载**组件，而卸载既不会触发防抖
- * 定时器、也不会触发 `blur`（移除一个正在聚焦的元素不产生 blur 事件）——
- * 用户刚敲的一整段系统提示词就这样静默消失了。
- *
- * 用 ref 读最新值、依赖数组留空，保证只在真正卸载时补交一次；如果直接依赖
- * 回调（父组件每次渲染都会新建闭包），每次渲染都会误触发一次提交。
- */
-function useFlushOnUnmount(dirty: boolean, flush: () => void) {
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
-  const flushRef = useRef(flush);
-  flushRef.current = flush;
-
-  useEffect(
-    () => () => {
-      if (dirtyRef.current) flushRef.current();
-    },
-    [],
-  );
-}
-
-/**
- * 带本地草稿的数字输入。
- *
- * 为什么不能直接 `onChange` 就落盘：`update_settings` 每次都会把整份配置
- * 原子写一次（临时文件 + `fsync` + rename）。逐字符提交的话，输入
- * 「32000」这一个动作就是 5 次带 fsync 的磁盘写 —— 卡顿而且毫无意义。
- * 这里改成「打字只改草稿，失焦、回车或卸载才提交」。
- */
-function NumberField({
-  value,
-  min,
-  max,
-  step,
-  onCommit,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  onCommit: (next: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-
-  useEffect(() => setDraft(String(value)), [value]);
-
-  const commit = () => {
-    const parsed = Number(draft);
-    if (!Number.isFinite(parsed) || draft.trim() === "") {
-      setDraft(String(value));
-      return;
-    }
-    const clamped = Math.min(max, Math.max(min, Math.round(parsed)));
-    setDraft(String(clamped));
-    if (clamped !== value) onCommit(clamped);
-  };
-
-  // Esc 关面板不会触发 blur，靠这个补交。
-  useFlushOnUnmount(draft !== String(value), commit);
-
-  return (
-    <input
-      type="number"
-      value={draft}
-      min={min}
-      max={max}
-      step={step}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
-      }}
-    />
-  );
-}
-
-/**
- * 系统提示词文本框：同样先改草稿，停手 500ms 再落盘。
- *
- * 提示词往往写得很长，逐字符落盘意味着敲一篇 500 字的提示词就是 500 次
- * 临时文件 + fsync + rename。
- */
-function DebouncedTextarea({
-  value,
-  rows,
-  onCommit,
-}: {
-  value: string;
-  rows: number;
-  onCommit: (next: string) => void;
-}) {
-  const [draft, setDraft] = useState(value);
-
-  useEffect(() => setDraft(value), [value]);
-
-  useEffect(() => {
-    if (draft === value) return;
-    const timer = window.setTimeout(() => onCommit(draft), 500);
-    return () => window.clearTimeout(timer);
-  }, [draft, value, onCommit]);
-
-  // 停手不到 500ms 就切标签 / 关面板：把还没落盘的编辑补交上去。
-  useFlushOnUnmount(draft !== value, () => onCommit(draft));
-
-  return (
-    <textarea
-      rows={rows}
-      value={draft}
-      onChange={(e) => setDraft(e.target.value)}
-    />
-  );
-}
-
-/**
- * 通用滑块：拖动时只看草稿，停手 350ms 才落盘。
- *
- * 否则拖一次滑块会产生几十次 fsync —— 每次都要写临时文件、刷盘、改名字。
- * （temperature、窗口不透明度、字号共用这一段。）
- *
- * `onPreview` 是给「改完要立刻看见」的项用的：拖动时先改 CSS 变量，
- * 落盘仍然走 350ms 节流。
- */
-function RangeField({
-  value,
-  min,
-  max,
-  step,
-  onCommit,
-  onPreview,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  onCommit: (next: number) => void;
-  onPreview?: (next: number) => void;
-}) {
-  const [draft, setDraft] = useState(value);
-
-  useEffect(() => setDraft(value), [value]);
-
-  useEffect(() => {
-    if (draft === value) return;
-    const timer = window.setTimeout(() => onCommit(draft), 350);
-    return () => window.clearTimeout(timer);
-    // onPreview 不参与依赖：它是即时生效的，不该触发提交计时器。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, value, onCommit]);
-
-  // 拖完 350ms 内就关面板的话，把最后一次的值补交上去。
-  useFlushOnUnmount(draft !== value, () => onCommit(draft));
-
-  return (
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={draft}
-      onChange={(e) => {
-        const next = Number(e.target.value);
-        setDraft(next);
-        onPreview?.(next);
-      }}
-    />
-  );
-}
-
-function TemperatureField({
-  value,
-  onCommit,
-}: {
-  value: number;
-  onCommit: (next: number) => void;
-}) {
-  return (
-    <RangeField value={value} min={0} max={2} step={0.1} onCommit={onCommit} />
-  );
-}
-
-/**
- * 角色（人设）编辑器。
- *
- * 三条规则写在界面上而不是藏在代码里：
- * - 内置模板**可以改、不能删**（删了就找不回来，用户只能手工补）；
- * - 名字或提示词为空时**不提交**，本地回退并给一句提示 ——
- *   后端会拒绝空值，与其弹一个「保存失败」的红条，不如根本不发出去；
- * - 改完立刻生效于**下一个问题**（解析发生在发送那一刻，不是建会话时），
- *   已有会话不会因为改了措辞而需要重建。
- */
-function RoleEditor() {
-  const config = useConfig((s) => s.config);
-  const patch = useConfig((s) => s.patch);
-  const pushNotice = useUi((s) => s.pushNotice);
-  if (!config) return null;
-
-  const roles = config.roles ?? [];
-
-  // 失败时 store 里已经写了 error（会渲染成提示条），这里只负责别让
-  // 未处理的 promise 拒绝冒到控制台。
-  const save = (next: RolePreset[]) => {
-    void patch({ roles: next }).catch(() => undefined);
-  };
-
-  return (
-    <div className="field">
-      <span>角色（人设）—— 在输入框上方按会话切换；内置模板可改不可删</span>
-      <div className="role-editor">
-        {roles.map((role) => (
-          <div className="role-row" key={role.id}>
-            <div className="role-row-head">
-              <input
-                className="role-name"
-                value={role.name}
-                onChange={(e) =>
-                  save(
-                    roles.map((r) =>
-                      r.id === role.id ? { ...r, name: e.target.value } : r,
-                    ),
-                  )
-                }
-                onBlur={() => {
-                  if (role.name.trim() === "") {
-                    pushNotice("角色名字不能为空");
-                    // 名字被清空时不让它停留在空值上：后端会拒，界面也会显示一个
-                    // 「没有名字的角色」——回退成默认名比报错更省事。
-                    save(
-                      roles.map((r) =>
-                        r.id === role.id ? { ...r, name: "未命名角色" } : r,
-                      ),
-                    );
-                  }
-                }}
-              />
-              {role.builtin ? (
-                <span className="role-tag">内置</span>
-              ) : (
-                <button
-                  className="role-delete"
-                  title="删除这个角色"
-                  onClick={() => {
-                    if (window.confirm(`删除角色「${role.name}」？`)) {
-                      save(roles.filter((r) => r.id !== role.id));
-                    }
-                  }}
-                >
-                  删除
-                </button>
-              )}
-            </div>
-            <DebouncedTextarea
-              value={role.prompt}
-              rows={3}
-              onCommit={(next) => {
-                if (next.trim() === "") {
-                  pushNotice(`角色「${role.name}」的提示词不能为空`);
-                  return;
-                }
-                save(
-                  roles.map((r) => (r.id === role.id ? { ...r, prompt: next } : r)),
-                );
-              }}
-            />
-          </div>
-        ))}
-
-        <button
-          className="ghost-button"
-          onClick={() => save([...roles, blankRole()])}
-        >
-          + 新增角色
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 技能编辑器。
- *
- * 与角色编辑器并排放在「对话」页，因为两者都是「换个说法让模型干不同的事」——
- * 但它们的差别要在这里说清楚（用户最容易混的就是这两个）：
- * 角色跟着**会话**走，技能只作用于**下一条消息**，而且技能能指定用哪些工具。
- *
- * 工具那一栏刻意做成**勾选已知工具**而不是自由输入：写错一个名字的后果很隐蔽
- * （技能看起来正常，但那个工具永远不生效），后端虽然会报错，但在界面上根本
- * 不给你写错的机会更好。
- */
-function SkillEditor() {
-  const config = useConfig((s) => s.config);
-  const patch = useConfig((s) => s.patch);
-  const pushNotice = useUi((s) => s.pushNotice);
-  if (!config) return null;
-
-  const skills = config.skills ?? [];
-  const save = (next: SkillPreset[]) => {
-    void patch({ skills: next }).catch(() => undefined);
-  };
-  const knownTools = KNOWN_TOOL_NAMES;
-
-  return (
-    <div className="field">
-      <span>
-        技能 —— 一次性的任务指令，在输入框里选或直接打 <code>/名字</code>；
-        还可以指定这条消息能用哪些工具
-      </span>
-      <div className="role-editor">
-        {skills.map((skill) => (
-          <div className="role-row" key={skill.id}>
-            <div className="role-row-head">
-              <input
-                className="role-name"
-                value={skill.name}
-                onChange={(e) =>
-                  save(
-                    skills.map((s) =>
-                      s.id === skill.id ? { ...s, name: e.target.value } : s,
-                    ),
-                  )
-                }
-                onBlur={() => {
-                  if (skill.name.trim() === "") {
-                    pushNotice("技能名字不能为空");
-                    save(
-                      skills.map((s) =>
-                        s.id === skill.id ? { ...s, name: "未命名技能" } : s,
-                      ),
-                    );
-                  }
-                }}
-              />
-              {skill.builtin ? (
-                <span className="role-tag">内置</span>
-              ) : (
-                <button
-                  className="role-delete"
-                  title="删除这个技能"
-                  onClick={() => {
-                    if (window.confirm(`删除技能「${skill.name}」？`)) {
-                      save(skills.filter((s) => s.id !== skill.id));
-                    }
-                  }}
-                >
-                  删除
-                </button>
-              )}
-            </div>
-            <input
-              className="role-name"
-              placeholder="一句话说明它做什么（会显示在输入框的提示里）"
-              value={skill.description}
-              onChange={(e) =>
-                save(
-                  skills.map((s) =>
-                    s.id === skill.id ? { ...s, description: e.target.value } : s,
-                  ),
-                )
-              }
-            />
-            <DebouncedTextarea
-              value={skill.prompt}
-              rows={3}
-              onCommit={(next) => {
-                if (next.trim() === "") {
-                  pushNotice(`技能「${skill.name}」的指令不能为空`);
-                  return;
-                }
-                save(
-                  skills.map((s) => (s.id === skill.id ? { ...s, prompt: next } : s)),
-                );
-              }}
-            />
-            <div className="skill-tools">
-              <span className="settings-hint">
-                {skill.tools.length === 0
-                  ? "工具：不干预（沿用上面的工具开关）"
-                  : `工具：只用 ${skill.tools.join("、")}`}
-              </span>
-              <div className="skill-tools-list">
-                {knownTools.map((tool) => (
-                  <label className="compare-chip" key={tool}>
-                    <input
-                      type="checkbox"
-                      checked={skill.tools.includes(tool)}
-                      onChange={() =>
-                        save(
-                          skills.map((s) =>
-                            s.id === skill.id
-                              ? {
-                                  ...s,
-                                  tools: s.tools.includes(tool)
-                                    ? s.tools.filter((t) => t !== tool)
-                                    : [...s.tools, tool],
-                                }
-                              : s,
-                          ),
-                        )
-                      }
-                    />
-                    <span>{toolLabel(tool)}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          </div>
-        ))}
-
-        <button className="ghost-button" onClick={() => save([...skills, blankSkill()])}>
-          + 新增技能
-        </button>
-      </div>
-    </div>
-  );
-}
-
 function AppearanceTab() {
   const config = useConfig((s) => s.config);
   const patch = useConfig((s) => s.patch);
@@ -1199,6 +780,40 @@ function GeneralTab() {
       </label>
 
       <AutostartField />
+
+      <label className="field checkbox">
+        <input
+          type="checkbox"
+          checked={config.autoSelectionEnabled}
+          onChange={(e) => void patch({ autoSelectionEnabled: e.target.checked }).catch((error) => setNotice(describeError(error)))}
+        />
+        <span>鼠标划词后显示快捷操作</span>
+      </label>
+
+      <label className="field">
+        <span>同时生成的任务数</span>
+        <input
+          key={config.maxConcurrentGenerations}
+          className="text-input"
+          type="number"
+          min={1}
+          step={1}
+          defaultValue={config.maxConcurrentGenerations}
+          onBlur={(e) => {
+            const input = e.currentTarget;
+            const amount = input.valueAsNumber;
+            if (!Number.isSafeInteger(amount) || amount < 1) {
+              input.value = String(config.maxConcurrentGenerations);
+              setNotice("并发生成额度必须是正整数");
+            } else if (amount !== config.maxConcurrentGenerations) {
+              void patch({ maxConcurrentGenerations: amount }).catch((error) => {
+                input.value = String(config.maxConcurrentGenerations);
+                setNotice(describeError(error));
+              });
+            }
+          }}
+        />
+      </label>
 
       <McpSection />
 

@@ -13,7 +13,9 @@ use tauri::State;
 
 use crate::errors::{AppError, AppResult};
 use crate::models::chat::{Conversation, MessageHit, StoredMessage};
-use crate::storage::database::Database;
+use crate::state::AppState;
+use crate::storage::config::ConfigStore;
+use crate::storage::database::{ConversationCursor, Database, TurnTarget};
 use crate::storage::new_id;
 
 #[derive(Debug, Serialize)]
@@ -21,6 +23,7 @@ use crate::storage::new_id;
 pub struct ConversationDetail {
     pub conversation: Conversation,
     pub messages: Vec<StoredMessage>,
+    pub has_older: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,23 +37,41 @@ pub struct UsageTotals {
 pub async fn list_conversations(
     db: State<'_, Database>,
     limit: Option<i64>,
+    after: Option<ConversationCursor>,
 ) -> AppResult<Vec<Conversation>> {
-    db.list_conversations(limit.unwrap_or(200).clamp(1, 1000))
+    db.conversation_page(limit.unwrap_or(100).clamp(1, 200), after.as_ref())
 }
 
 #[tauri::command]
 pub async fn get_conversation(
     db: State<'_, Database>,
     id: String,
+    anchor: Option<String>,
+    before: Option<String>,
 ) -> AppResult<ConversationDetail> {
     let conversation = db
         .get_conversation(&id)?
         .ok_or_else(|| AppError::invalid("会话不存在"))?;
-    let messages = db.list_messages(&id)?;
+    let (messages, has_older) = db.message_page(
+        &id,
+        anchor.as_deref().or(before.as_deref()),
+        anchor.is_some(),
+        20,
+    )?;
     Ok(ConversationDetail {
         conversation,
         messages,
+        has_older,
     })
+}
+
+#[tauri::command]
+pub async fn get_conversation_metadata(
+    db: State<'_, Database>,
+    id: String,
+) -> AppResult<Conversation> {
+    db.get_conversation(&id)?
+        .ok_or_else(|| AppError::invalid("会话不存在"))
 }
 
 #[tauri::command]
@@ -97,12 +118,48 @@ pub async fn set_conversation_role(
 }
 
 #[tauri::command]
-pub async fn delete_conversation(db: State<'_, Database>, id: String) -> AppResult<()> {
+pub async fn set_conversation_model(
+    db: State<'_, Database>,
+    config: State<'_, ConfigStore>,
+    id: String,
+    provider_id: String,
+    model_key: String,
+) -> AppResult<()> {
+    if !config.read(|cfg| {
+        cfg.provider(&provider_id)
+            .is_some_and(|provider| provider.models.iter().any(|model| model.key == model_key))
+    }) {
+        return Err(AppError::invalid("模型已失效，请重新选择模型"));
+    }
+    db.set_conversation_model(&TurnTarget {
+        conversation_id: &id,
+        provider_id: &provider_id,
+        model_key: &model_key,
+    })
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    db: State<'_, Database>,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
+    let _access = state
+        .scheduler
+        .write_after_cancel(Some(&id), || state.cancel_conversation_tasks(Some(&id)))
+        .await?;
     db.delete_conversation(&id)
 }
 
 #[tauri::command]
-pub async fn clear_all_history(db: State<'_, Database>) -> AppResult<()> {
+pub async fn clear_all_history(
+    db: State<'_, Database>,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let _access = state
+        .scheduler
+        .write_after_cancel(None, || state.cancel_conversation_tasks(None))
+        .await?;
     db.clear_all_history()
 }
 
@@ -166,10 +223,12 @@ pub fn validate_images(images: &[String]) -> AppResult<()> {
 #[tauri::command]
 pub async fn save_user_message(
     db: State<'_, Database>,
+    state: State<'_, AppState>,
     conversation_id: String,
     content: String,
     images: Option<Vec<String>>,
 ) -> AppResult<String> {
+    let _access = state.scheduler.write(&conversation_id)?;
     let images = images.unwrap_or_default();
     validate_images(&images)?;
 
@@ -197,7 +256,13 @@ pub async fn save_user_message(
 }
 
 #[tauri::command]
-pub async fn update_message(db: State<'_, Database>, id: String, content: String) -> AppResult<()> {
+pub async fn update_message(
+    db: State<'_, Database>,
+    state: State<'_, AppState>,
+    id: String,
+    content: String,
+) -> AppResult<()> {
+    let _access = state.scheduler.write(&db.conversation_of_message(&id)?)?;
     if content.trim().is_empty() {
         return Err(AppError::invalid("消息内容为空"));
     }
@@ -268,7 +333,12 @@ mod tests {
 }
 
 #[tauri::command]
-pub async fn delete_message(db: State<'_, Database>, id: String) -> AppResult<()> {
+pub async fn delete_message(
+    db: State<'_, Database>,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
+    let _access = state.scheduler.write(&db.conversation_of_message(&id)?)?;
     db.delete_message(&id)
 }
 

@@ -1,3 +1,4 @@
+import { describeError } from "../lib/errors";
 import { create } from "zustand";
 
 import { clampFontSize, clampOpacity } from "../lib/appearance";
@@ -74,6 +75,14 @@ interface ConfigState {
   clearError: () => void;
 }
 
+let pendingWrite = Promise.resolve();
+
+function queueWrite(write: () => Promise<void>): Promise<void> {
+  const next = pendingWrite.then(write);
+  pendingWrite = next.catch(() => undefined);
+  return next;
+}
+
 export const useConfig = create<ConfigState>((set) => ({
   config: null,
   info: null,
@@ -91,7 +100,7 @@ export const useConfig = create<ConfigState>((set) => ({
     }
   },
 
-  patch: async (patch) => {
+  patch: (patch) => queueWrite(async () => {
     try {
       const config = await api.updateSettings(patch);
       applyTheme(config.theme);
@@ -102,23 +111,29 @@ export const useConfig = create<ConfigState>((set) => ({
         await api.applyProxy();
       }
     } catch (e) {
-      set({ error: String(e) });
+      // A setting can be persisted even when its OS hook or window update fails.
+      const config = await api.getConfig().catch(() => null);
+      if (config) {
+        applyTheme(config.theme);
+        applyAppearance(config);
+      }
+      set({ ...(config ? { config } : {}), error: describeError(e) });
       throw e;
     }
-  },
+  }),
 
-  setShortcut: async (shortcut) => {
+  setShortcut: (shortcut) => queueWrite(async () => {
     // 先让后端试着注册；抢不到键位就会抛错，此时配置不变。
     await api.setShortcut(shortcut);
     const config = await api.getConfig();
     set({ config });
-  },
+  }),
 
-  setQuickActionShortcut: async (shortcut) => {
+  setQuickActionShortcut: (shortcut) => queueWrite(async () => {
     await api.setQuickActionShortcut(shortcut);
     const config = await api.getConfig();
     set({ config });
-  },
+  }),
 
   /**
    * 重置设置：后端把偏好恢复成默认值（保留服务商与密钥），
@@ -127,12 +142,12 @@ export const useConfig = create<ConfigState>((set) => ({
    * 不同步的话会出现「设置重置了、但界面还是旧主题」——
    * 因为主题/透明度/字号是写在 DOM 上的，不是从 store 直接渲染的。
    */
-  resetSettings: async () => {
+  resetSettings: () => queueWrite(async () => {
     const config = await api.resetSettings();
     applyTheme(config.theme);
     applyAppearance(config);
     set({ config, error: null });
-  },
+  }),
 
   clearError: () => set({ error: null }),
 }));

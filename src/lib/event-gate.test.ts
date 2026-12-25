@@ -22,15 +22,13 @@ function errorEvent(requestId: string, seq: number): SequencedChatEvent {
   };
 }
 
-/** 终态之后才发出的后台事件（真实场景：滚动摘要）。 */
+/** 用摘要事件覆盖终态后的高序号兼容路径。 */
 function summary(requestId: string, seq: number): SequencedChatEvent {
   return {
     type: "summary_updated",
     requestId,
     seq,
     conversationId: "c1",
-    summary: "摘要",
-    coveredMessages: 12,
   };
 }
 

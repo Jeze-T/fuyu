@@ -103,6 +103,21 @@ const MessageBubble = memo(function MessageBubble({
           </div>
         ) : null}
 
+        {message.images.length > 0 ? (
+          <div className="bubble-images">
+            {message.images.map((url, index) => (
+              <img
+                // 图片没有稳定 id，用「下标 + 尾部内容」当 key 即可：
+                // 同一个气泡里的图片不会重排。
+                key={`${index}-${url.slice(-16)}`}
+                className="bubble-image"
+                src={url}
+                alt={`图片 ${index + 1}`}
+              />
+            ))}
+          </div>
+        ) : null}
+
         {isUser ? (
           editing ? (
             <div className="edit-box">
@@ -137,20 +152,6 @@ const MessageBubble = memo(function MessageBubble({
             </div>
           ) : (
             <>
-              {message.images.length > 0 ? (
-                <div className="bubble-images">
-                  {message.images.map((url, index) => (
-                    <img
-                      // 图片没有稳定 id，用「下标 + 尾部内容」当 key 即可：
-                      // 同一个气泡里的图片不会重排。
-                      key={`${index}-${url.slice(-16)}`}
-                      className="bubble-image"
-                      src={url}
-                      alt={`图片 ${index + 1}`}
-                    />
-                  ))}
-                </div>
-              ) : null}
               {/* 只贴图不写字时，别渲染一个空的文字块。 */}
               {message.content ? (
                 <div className="plain" title="双击编辑" onDoubleClick={startEdit}>
@@ -163,7 +164,7 @@ const MessageBubble = memo(function MessageBubble({
           <Markdown text={message.content} />
         )}
 
-        {message.streaming ? <span className="caret" /> : null}
+        {message.queued && message.streaming ? <div className="bubble-note">等待生成…</div> : message.streaming ? <span className="caret" /> : null}
 
         {message.error ? (
           <div className="bubble-error">
@@ -250,15 +251,21 @@ function ApprovalCard({ approval }: { approval: PendingApproval }) {
 export function MessageList() {
   const stored = useChat((s) => s.messages);
   const live = useChat((s) => s.live);
-  const activeId = useChat((s) => s.activeId);
+  const activeId = useChat((s) => s.activeId ?? s.draftId);
+  const routes = useChat((s) => s.routes);
   const loading = useChat((s) => s.loadingMessages);
   const retry = useChat((s) => s.retry);
   const editAndResend = useChat((s) => s.editAndResend);
   const deleteMessage = useChat((s) => s.deleteMessage);
-  const pendingApprovals = useChat((s) => s.pendingApprovals);
+  const pendingApprovals = useChat((s) => s.pendingApprovals).filter((item) => routes[item.requestId]?.conversationId === activeId);
   const activeSummary = useChat((s) => s.activeSummary);
   const activeSummaryCount = useChat((s) => s.activeSummaryCount);
   const highlightId = useChat((s) => s.highlightMessageId);
+  const hasOlder = useChat((s) => s.hasOlderMessages);
+  const loadingOlder = useChat((s) => s.loadingOlder);
+  const historyAnchor = useChat((s) => s.historyAnchor);
+  const loadOlder = useChat((s) => s.loadOlderMessages);
+  const selectConversation = useChat((s) => s.selectConversation);
   const setHighlight = useChat((s) => s.setHighlight);
 
   const [showSummary, setShowSummary] = useState(false);
@@ -352,6 +359,12 @@ export function MessageList() {
         </div>
       ) : null}
 
+      {hasOlder || historyAnchor ? (
+        <div className="history-page-actions">
+          {hasOlder ? <button className="ghost-button" disabled={loadingOlder} onClick={() => void loadOlder()}>更早消息</button> : null}
+          {historyAnchor && <button className="ghost-button" onClick={() => void selectConversation(activeId)}>返回最新消息</button>}
+        </div>
+      ) : null}
       <div className="message-scroll">
         <Virtuoso
           ref={virtuosoRef}
@@ -381,7 +394,7 @@ export function MessageList() {
       {pendingApprovals.length > 0 ? (
         <div className="approval-stack">
           {pendingApprovals.map((approval) => (
-            <ApprovalCard key={approval.callId} approval={approval} />
+            <ApprovalCard key={`${approval.requestId}:${approval.callId}`} approval={approval} />
           ))}
         </div>
       ) : null}

@@ -6,14 +6,15 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
-  AdoptedImage,
+  AcceptedTurn,
+  ChatSubmitRequest,
+  SelectionAction,
   AdoptedTurn,
   AppConfig,
   AppInfo,
   CompareTarget,
   Conversation,
   Diagnostics,
-  GeneratedImage,
   KbDocument,
   KbHit,
   KbStats,
@@ -34,6 +35,7 @@ import type {
 export interface ConversationDetail {
   conversation: Conversation;
   messages: StoredMessage[];
+  hasOlder: boolean;
 }
 
 export interface SettingsPatch {
@@ -43,6 +45,9 @@ export interface SettingsPatch {
   hideOnBlur?: boolean;
   rememberWindowPosition?: boolean;
   quickActionEnabled?: boolean;
+  autoSelectionEnabled?: boolean;
+  alwaysOnTop?: boolean;
+  maxConcurrentGenerations?: number;
   /** 长期记忆开关。 */
   memoryEnabled?: boolean;
   /** 一问多答的对比目标（整表覆写）。 */
@@ -119,6 +124,12 @@ export const api = {
     invoke<string>("test_provider", { providerId, modelKey }),
 
   // ---- 对话
+  chatSubmit: (request: ChatSubmitRequest) =>
+    invoke<AcceptedTurn>("chat_submit", { request }),
+  chatTaskState: (requestId: string) =>
+    invoke<"queued" | "running" | null>("chat_task_state", { requestId }),
+  chatAdmission: (requestId: string) =>
+    invoke<AcceptedTurn | null>("chat_admission", { requestId }),
   chatSend: (request: {
     providerId: string;
     modelKey: string;
@@ -146,25 +157,6 @@ export const api = {
     invoke<UpdateCheck>("check_update", { force }),
   /** 用系统默认浏览器打开发布页。 */
   openUpdatePage: (url: string) => invoke<void>("open_update_page", { url }),
-  /** 文生图：向服务商的 images/generations 发一次请求。 */
-  generateImage: (prompt: string, size?: string | null) =>
-    invoke<GeneratedImage>("generate_image", { prompt, size: size ?? null }),
-  /**
-   * 把生成的图片写进会话（一条提问 + 一条带图的回答，一个事务）。
-   *
-   * ⚠️ 参数必须**平铺**传（`request`），不能包成 `{ request }`：
-   * Tauri 是按名字取命令参数的，包一层之后它会报
-   * `missing required key conversationId` —— 而这个错误**只有真机点一次
-   * 「画图」才会暴露**。Rust 测试直接调命令函数（参数是对的），
-   * 前端测试只验 store 会调用这里，错的恰恰是中间这层 IPC 名字匹配。
-   * 这一处曾经让「画图」在实际应用里完全不可用。
-   */
-  appendImageTurn: (request: {
-    conversationId: string;
-    prompt: string;
-    image: string;
-    model: string;
-  }) => invoke<AdoptedImage>("append_image_turn", request),
   chatCancel: (requestId: string) =>
     invoke<boolean>("chat_cancel", { requestId }),
   /**
@@ -174,12 +166,13 @@ export const api = {
    * 才产生真正的消息 —— 对比是草稿纸。
    */
   adoptAnswer: (request: {
+    requestId: string;
     conversationId: string;
     question: string;
     answer: string;
     providerId: string;
     modelKey: string;
-  }) => invoke<AdoptedTurn>("adopt_answer", { request }),
+  }) => invoke<AdoptedTurn>("adopt_answer", request),
   chatApproveTool: (
     requestId: string,
     callId: string,
@@ -278,10 +271,15 @@ export const api = {
   memoryRelevant: (query: string) => invoke<Memory[]>("memory_relevant", { query }),
 
   // ---- 历史
-  listConversations: (limit?: number) =>
-    invoke<Conversation[]>("list_conversations", { limit: limit ?? null }),
-  getConversation: (id: string) =>
-    invoke<ConversationDetail>("get_conversation", { id }),
+  listConversations: (limit?: number, after?: Pick<Conversation, "id" | "pinned" | "updatedAt">) =>
+    invoke<Conversation[]>("list_conversations", {
+      limit: limit ?? null,
+      after: after ? { id: after.id, pinned: after.pinned, updatedAt: after.updatedAt } : null,
+    }),
+  getConversation: (id: string, anchor?: string, before?: string) =>
+    invoke<ConversationDetail>("get_conversation", { id, anchor: anchor ?? null, before: before ?? null }),
+  getConversationMetadata: (id: string) =>
+    invoke<Conversation>("get_conversation_metadata", { id }),
   createConversation: (
     providerId: string,
     modelKey: string,
@@ -296,6 +294,8 @@ export const api = {
     invoke<void>("rename_conversation", { id, title }),
   setConversationPinned: (id: string, pinned: boolean) =>
     invoke<void>("set_conversation_pinned", { id, pinned }),
+  setConversationModel: (id: string, providerId: string, modelKey: string) =>
+    invoke<void>("set_conversation_model", { id, providerId, modelKey }),
   setConversationRole: (id: string, roleId: string | null) =>
     invoke<void>("set_conversation_role", { id, roleId }),
   deleteConversation: (id: string) =>
@@ -313,9 +313,15 @@ export const api = {
   tokenTotals: () =>
     invoke<{ inputTokens: number; outputTokens: number }>("token_totals"),
 
+  selectionReady: () => invoke<void>("selection_ready"),
+  selectionDismiss: () => invoke<void>("selection_dismiss"),
+  selectionAction: (captureId: string, action: SelectionAction) =>
+    invoke<void>("selection_action", { captureId, action }),
+
   // ---- 窗口
   showWindow: () => invoke<void>("show_window"),
   hideWindow: () => invoke<void>("hide_window"),
+  hideWindowOnBlur: () => invoke<void>("hide_window_on_blur"),
   finishHide: () => invoke<void>("finish_hide"),
   toggleWindow: () => invoke<void>("toggle_window"),
   setWindowMode: (expanded: boolean) =>

@@ -33,12 +33,23 @@ pub fn hide_window(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+pub fn hide_window_on_blur(app: AppHandle) {
+    if let Some(window) = manager::main_window(&app) {
+        if !window.is_focused().unwrap_or(false) && !manager::foreground_belongs_to_app() {
+            manager::save_position(&window);
+            manager::hide_with_animation(&window);
+        }
+    }
+}
+
 /// 前端退场动画播完后调用，取消兜底强制隐藏。
 #[tauri::command]
 pub fn finish_hide(app: AppHandle) {
-    HIDE_PENDING.store(false, Ordering::SeqCst);
-    if let Some(window) = manager::main_window(&app) {
-        let _ = window.hide();
+    if HIDE_PENDING.swap(false, Ordering::SeqCst) {
+        if let Some(window) = manager::main_window(&app) {
+            let _ = window.hide();
+        }
     }
 }
 

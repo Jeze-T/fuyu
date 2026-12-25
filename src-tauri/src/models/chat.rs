@@ -80,6 +80,59 @@ pub struct ChatSendRequest {
     pub skill_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnMode {
+    Send,
+    Retry,
+    EditAndResend,
+    Image,
+    RetryImage,
+    Adopt,
+}
+
+impl TurnMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Retry => "retry",
+            Self::EditAndResend => "editAndResend",
+            Self::Image => "image",
+            Self::RetryImage => "retryImage",
+            Self::Adopt => "adopt",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSubmitRequest {
+    pub request_id: String,
+    pub conversation_id: Option<String>,
+    pub new_conversation_id: Option<String>,
+    pub mode: TurnMode,
+    pub target_message_id: Option<String>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    pub provider_id: String,
+    pub model_key: String,
+    pub skill_id: Option<String>,
+    #[serde(default)]
+    pub enable_tools: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedTurn {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub user_message_id: String,
+    pub assistant_message_id: String,
+    pub target_changed: bool,
+}
+
 /// 模型请求的一次工具调用（原生 function calling 的累积结果）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,19 +237,8 @@ pub struct StoredMessage {
     /// data URL 形式的图片（只有用户消息可能有）。
     #[serde(default)]
     pub images: Vec<String>,
-}
-
-/// 供滚动摘要使用的轻量消息视图。
-///
-/// 刻意**不含图片字节**：摘要只需要文字，而 `images_json` 里的 base64
-/// 可能有几十 MB。`has_images` 用来给「只发图不写字」的消息留个痕迹，
-/// 否则它在摘要提示词里会变成一条空消息被跳过。
-#[derive(Debug, Clone, PartialEq)]
-pub struct MessageText {
-    pub id: String,
-    pub role: String,
-    pub content: String,
-    pub has_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_kind: Option<String>,
 }
 
 /// 正文搜索的命中项。
@@ -223,12 +265,23 @@ pub struct MessageHit {
     rename_all_fields = "camelCase"
 )]
 pub enum ChatEvent {
+    Queued {
+        request_id: String,
+    },
     /// 请求已发出，前端可以进入“生成中”状态。
-    Start { request_id: String },
+    Start {
+        request_id: String,
+    },
     /// 正文增量。
-    Delta { request_id: String, text: String },
+    Delta {
+        request_id: String,
+        text: String,
+    },
     /// 思考过程增量（DeepSeek-R1 等模型的 reasoning_content）。
-    ReasoningDelta { request_id: String, text: String },
+    ReasoningDelta {
+        request_id: String,
+        text: String,
+    },
     /// 上下文超出预算，较早的消息被省略了。
     ///
     /// 必须让用户看见：静默丢弃历史会让人以为模型「忘了」前面说过的话。
@@ -250,8 +303,6 @@ pub enum ChatEvent {
     SummaryUpdated {
         request_id: String,
         conversation_id: String,
-        summary: String,
-        covered_messages: usize,
     },
     /// token 用量，通常在流末尾。
     Usage {
@@ -265,7 +316,9 @@ pub enum ChatEvent {
         reason: Option<String>,
     },
     /// 用户主动取消。
-    Cancelled { request_id: String },
+    Cancelled {
+        request_id: String,
+    },
     /// 出错。`retryable` 告诉前端要不要给“重试”按钮。
     Error {
         request_id: String,

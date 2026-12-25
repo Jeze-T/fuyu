@@ -18,46 +18,44 @@ interface UiStore {
    * 表现为「窗口一闪而过」。
    */
   blurGuardUntil: number;
-  /**
-   * 划词取词（Alt+Q）抓到的文本。Composer 订阅它，非空时把它追加进输入框。
-   *
-   * 用 store 而不是直接操作 DOM：取词发生在「窗口还没聚焦」的时刻，
-   * 而输入框的草稿是 React 本地状态，两者需要一个通道对接。
-   */
-  injectedInput: string | null;
+  captureId: string | null;
+  captureError: string | null;
+  startCapture: (id: string) => void;
+  setCaptureError: (id: string, message: string | null) => void;
 
   setExpanded: (expanded: boolean) => void;
   openSettings: () => void;
   closeSettings: () => void;
   toggleSidebar: () => void;
+  hideSidebar: () => void;
   setPhase: (phase: UiStore["phase"]) => void;
   guardBlur: (ms: number) => void;
   pushNotice: (message: string) => void;
   setNotices: (messages: string[]) => void;
   dismissNotice: (index: number) => void;
-  injectInput: (text: string) => void;
-  consumeInjectedInput: () => void;
 }
 
 export const useUi = create<UiStore>((set) => ({
   expanded: false,
   settingsOpen: false,
-  sidebarHidden: false,
+  sidebarHidden: true,
   phase: "hidden",
   notices: [],
   blurGuardUntil: 0,
-  injectedInput: null,
+  captureId: null,
+  captureError: null,
+  startCapture: (captureId) => set({ captureId, captureError: null }),
+  setCaptureError: (id, captureError) => set((state) => state.captureId === id ? { captureError } : {}),
 
   setExpanded: (expanded) => set({ expanded }),
   openSettings: () => set({ settingsOpen: true }),
   closeSettings: () => set({ settingsOpen: false }),
   toggleSidebar: () => set((s) => ({ sidebarHidden: !s.sidebarHidden })),
+  hideSidebar: () => set({ sidebarHidden: true }),
   setPhase: (phase) => set({ phase }),
   guardBlur: (ms) => set({ blurGuardUntil: Date.now() + ms }),
   pushNotice: (message) => set((s) => ({ notices: [...s.notices, message] })),
   setNotices: (messages) => set({ notices: messages }),
   dismissNotice: (index) =>
     set((s) => ({ notices: s.notices.filter((_, i) => i !== index) })),
-  injectInput: (text) => set({ injectedInput: text }),
-  consumeInjectedInput: () => set({ injectedInput: null }),
 }));

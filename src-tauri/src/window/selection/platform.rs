@@ -1,44 +1,10 @@
-//! 划词取词：按 `Alt+Q` 抓取「其他程序中选中的文本」，唤起窗口并填入输入框。
-//!
-//! 优先通过 UI Automation 读取选区。控件不提供文字选区接口时，
-//! 根据控件选择对应的复制快捷键。整个过程只在用户触发快捷键时运行。
+//! Windows UI Automation and clipboard fallback for selection capture.
 
 use std::time::Duration;
 
-use tauri::Emitter;
-
-/// 等目标程序把复制结果放进剪贴板的最长时间。
 const POLL_TIMEOUT: Duration = Duration::from_millis(1350);
-const POLL_INTERVAL: Duration = Duration::from_millis(40);
-/// 等热键的修饰键（Alt / Shift / Win）松开的最长时间。
-///
-/// 热键触发时 Alt 还物理按着，此时注入的 Ctrl+C 会变成 Alt+Ctrl+C，
-/// 没有程序会把它当「复制」。等用户松手再发。
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
-
-/// 热键入口：抓选区 → 唤起窗口 → 把文本交给前端。
-///
-/// 顺序很重要：模拟的 Ctrl+C 只会到达**当前拥有选区的那个窗口**，所以助手
-/// 窗口必须等复制完成之后再显示 —— 否则按键会打进我们自己的输入框，取词
-/// 永远失败。
-pub fn trigger(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = capture_selection();
-        let inner = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            let Some(window) = crate::window::manager::main_window(&inner) else {
-                return;
-            };
-            crate::window::manager::show_and_focus(&window);
-            let (event, payload) = match result {
-                Ok(text) => ("quick-action", text),
-                Err(error) => ("quick-action-error", error),
-            };
-            let _ = window.emit(event, payload);
-        });
-    });
-}
 
 /// UIA 成功但选区为空时通常不模拟复制。Chromium 虚拟编辑器和终端例外。
 #[cfg(any(windows, test))]
@@ -118,13 +84,20 @@ fn read_selection(control: &mut String) -> Selection {
         let Ok(element) = api.GetFocusedElement() else {
             return Selection::Unsupported;
         };
-        if element.CurrentIsPassword().is_ok_and(|value| value.as_bool()) {
+        if element
+            .CurrentIsPassword()
+            .is_ok_and(|value| value.as_bool())
+        {
             return Selection::Password;
         }
 
-        *control = element.CurrentClassName().map(|s| s.to_string()).unwrap_or_default();
+        *control = element
+            .CurrentClassName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         let selected = || -> windows::core::Result<String> {
-            let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+            let pattern =
+                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
             let ranges = pattern.GetSelection()?;
             let mut result = String::new();
             for i in 0..ranges.Length()? {
@@ -176,7 +149,8 @@ fn copy_key(window: &str, control: &str, vscode: bool) -> Option<CopyKey> {
 fn is_vscode(target: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     unsafe {
@@ -187,32 +161,50 @@ fn is_vscode(target: windows::Win32::Foundation::HWND) -> bool {
         };
         let mut path = [0u16; 1024];
         let mut size = path.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
-            windows::core::PWSTR(path.as_mut_ptr()), &mut size);
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut size,
+        );
         let _ = CloseHandle(process);
-        ok.is_ok() && String::from_utf16_lossy(&path[..size as usize])
-            .rsplit('\\').next().is_some_and(|exe| {
-                exe.eq_ignore_ascii_case("Code.exe") || exe.eq_ignore_ascii_case("Code - Insiders.exe")
-            })
+        ok.is_ok()
+            && String::from_utf16_lossy(&path[..size as usize])
+                .rsplit('\\')
+                .next()
+                .is_some_and(|exe| {
+                    exe.eq_ignore_ascii_case("Code.exe")
+                        || exe.eq_ignore_ascii_case("Code - Insiders.exe")
+                })
     }
 }
 
 /// 抓取当前选区。UIA 和剪贴板操作都在阻塞任务里完成。
 #[cfg(windows)]
-pub fn capture_selection() -> Result<String, String> {
+pub(super) fn capture_selection(
+    source: isize,
+    owner: isize,
+    automatic: bool,
+    logs: &crate::diagnostics::LogBuffer,
+) -> Result<String, String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
     let target = unsafe { GetForegroundWindow() };
+    if target.0 as isize != source {
+        return Err("前台窗口已切换，请重新选择文字".into());
+    }
     let mut class = [0; 128];
     let size = unsafe { GetClassNameW(target, &mut class) };
     if size <= 0 {
         return Err("找不到取词窗口，请重新选择文字".into());
     }
     let class = String::from_utf16_lossy(&class[..size as usize]);
+    let focus = focused_control(target);
     let mut control = String::new();
     let mut selection = read_selection(&mut control);
     // Chromium 首次打开辅助功能树时，焦点可能暂时是空白的 View。
-    if class.starts_with("Chrome_WidgetWin_") && (control == "View" || control.is_empty())
+    if class.starts_with("Chrome_WidgetWin_")
+        && (control == "View" || control.is_empty())
         && matches!(selection, Selection::Unsupported)
     {
         std::thread::sleep(Duration::from_millis(130));
@@ -221,9 +213,17 @@ pub fn capture_selection() -> Result<String, String> {
         }
         selection = read_selection(&mut control);
     }
-    if unsafe { GetForegroundWindow() } != target {
+    if unsafe { GetForegroundWindow() } != target || focused_control(target) != focus {
         return Err("前台窗口已切换，请重新选择文字".into());
     }
+    let outcome = match &selection {
+        Selection::Read(text) if !text.trim().is_empty() => "text",
+        Selection::Read(_) => "empty",
+        Selection::Password => "protected",
+        Selection::Terminal => "terminal",
+        Selection::Unsupported => "unavailable",
+    };
+    logs.record("selection", format!("UI Automation {outcome}"));
     let context = match control.as_str() {
         "xterm-helper-textarea" | "native-edit-context" => control.as_str(),
         _ => &class,
@@ -232,51 +232,98 @@ pub fn capture_selection() -> Result<String, String> {
         let code_terminal = control == "xterm-helper-textarea" && is_vscode(target);
         let key = copy_key(&class, &control, code_terminal)
             .ok_or("终端未提供选区，请使用终端的复制菜单后手动粘贴")?;
-        copy_selection(target, key)
+        if automatic && key == CopyKey::CtrlC {
+            return Err("此控件未提供可安全自动读取的选区".into());
+        }
+        copy_selection(target, owner, focus, key, logs)
     })
 }
 
-#[cfg(not(windows))]
-pub fn capture_selection() -> Result<String, String> {
-    Err("当前平台暂不支持划词取词".into())
+#[cfg(windows)]
+fn focused_control(target: windows::Win32::Foundation::HWND) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..GUITHREADINFO::default()
+    };
+    unsafe {
+        let thread = GetWindowThreadProcessId(target, None);
+        let _ = GetGUIThreadInfo(thread, &mut info);
+    }
+    info.hwndFocus.0 as isize
 }
 
 #[cfg(windows)]
-fn copy_selection(target: windows::Win32::Foundation::HWND, key: CopyKey) -> Result<String, String> {
-    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+fn copy_selection(
+    target: windows::Win32::Foundation::HWND,
+    owner: isize,
+    focus: isize,
+    key: CopyKey,
+    logs: &crate::diagnostics::LogBuffer,
+) -> Result<String, String> {
+    use windows::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     if !wait_for_modifier_release(MODIFIER_RELEASE_TIMEOUT) {
         return Err("请松开快捷键后重试".into());
     }
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板：{e}"))?;
+    let snapshot_sequence = unsafe { GetClipboardSequenceNumber() };
     let previous = clipboard.get_text().ok();
-    if unsafe { GetForegroundWindow() } != target {
+    let before = unsafe { GetClipboardSequenceNumber() };
+    let previous = previous.filter(|_| snapshot_sequence == before);
+    let mut target_pid = 0;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut target_pid)) };
+    let fresh_owner = || unsafe {
+        let Ok(owner) = GetClipboardOwner() else {
+            return false;
+        };
+        let mut clipboard_pid = 0;
+        GetWindowThreadProcessId(owner, Some(&mut clipboard_pid));
+        target_pid != 0 && target_pid == clipboard_pid
+    };
+    let still_focused =
+        || unsafe { GetForegroundWindow() == target } && focused_control(target) == focus;
+    if !still_focused() {
         return Err("前台窗口已切换，请重新选择文字".into());
     }
-    let before = unsafe { GetClipboardSequenceNumber() };
     send_copy(key)?;
 
     let deadline = std::time::Instant::now() + POLL_TIMEOUT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(POLL_INTERVAL);
-        if unsafe { GetForegroundWindow() } != target {
+        if !still_focused() {
             return Err("前台窗口已切换，请重新选择文字".into());
         }
         let after = unsafe { GetClipboardSequenceNumber() };
-        if before == after {
+        if before == after || !fresh_owner() {
             continue;
         }
         let Ok(text) = clipboard.get_text() else {
             continue;
         };
-        if !is_fresh_copy(before, after, &text) || unsafe { GetClipboardSequenceNumber() } != after {
+        if !is_fresh_copy(before, after, &text)
+            || !fresh_owner()
+            || unsafe { GetClipboardSequenceNumber() } != after
+        {
             continue;
         }
-        restore(&mut clipboard, previous);
+        if let Some(previous) = previous {
+            restore_locked(owner, after, &previous);
+        }
+        logs.record(
+            "selection",
+            format!("copy {key:?} · sequence {before} → {after}"),
+        );
         return Ok(text.trim().to_string());
     }
 
+    logs.record(
+        "selection",
+        format!("copy {key:?} · timeout at sequence {before}"),
+    );
     Err("没有收到选文。请选好文字后轻按并松开 Alt+Q，或先手动复制再粘贴。".into())
 }
 
@@ -285,11 +332,41 @@ fn is_fresh_copy(before: u32, after: u32, current: &str) -> bool {
     before != after && !current.trim().is_empty()
 }
 
-/// 仅尝试还原原有的纯文本。
+/// Hold the Windows clipboard lock across the sequence check and replacement.
 #[cfg(windows)]
-fn restore(clipboard: &mut arboard::Clipboard, previous: Option<String>) {
-    if let Some(text) = previous {
-        let _ = clipboard.set_text(text);
+fn restore_locked(owner: isize, expected: u32, text: &str) {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    if owner == 0 {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>()) else {
+            return;
+        };
+        let destination = GlobalLock(handle).cast::<u16>();
+        if destination.is_null() {
+            let _ = GlobalFree(Some(handle));
+            return;
+        }
+        destination.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+        let _ = GlobalUnlock(handle);
+        let mut transferred = false;
+        if OpenClipboard(Some(HWND(owner as *mut _))).is_ok() {
+            if GetClipboardSequenceNumber() == expected && EmptyClipboard().is_ok() {
+                const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
+                transferred = SetClipboardData(UNICODE_TEXT, Some(HANDLE(handle.0))).is_ok();
+            }
+            let _ = CloseClipboard();
+        }
+        if !transferred {
+            let _ = GlobalFree(Some(handle));
+        }
     }
 }
 
@@ -324,8 +401,9 @@ fn wait_for_modifier_release(timeout: Duration) -> bool {
 #[cfg(windows)]
 fn send_copy(method: CopyKey) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_C, VK_CONTROL, VK_SHIFT, VK_INSERT, VK_F11, KEYEVENTF_EXTENDEDKEY,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_F11, VK_INSERT,
+        VK_SHIFT,
     };
 
     fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -339,7 +417,11 @@ fn send_copy(method: CopyKey) -> Result<(), String> {
                         KEYEVENTF_KEYUP
                     } else {
                         KEYBD_EVENT_FLAGS(0)
-                    } | if vk == VK_INSERT { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) },
+                    } | if vk == VK_INSERT {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -397,8 +479,16 @@ mod tests {
     fn only_unsupported_non_terminal_controls_fall_back_to_copy() {
         let actual = resolve_selection(Selection::Unsupported, "Editor", || Ok("复制结果".into()));
         assert_eq!(actual.unwrap(), "复制结果");
-        for class in ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PuTTY"] {
-            assert!(resolve_selection(Selection::Unsupported, class, || panic!("禁止中断终端")).is_err());
+        for class in [
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "mintty",
+            "PuTTY",
+        ] {
+            assert!(
+                resolve_selection(Selection::Unsupported, class, || panic!("禁止中断终端"))
+                    .is_err()
+            );
         }
     }
 
@@ -418,9 +508,18 @@ mod tests {
 
     #[test]
     fn terminal_shortcuts_do_not_interrupt_commands() {
-        assert_eq!(copy_key("Chrome_WidgetWin_1", "native-edit-context", false), Some(CopyKey::CtrlInsert));
-        assert_eq!(copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", true), Some(CopyKey::CtrlShiftF11));
-        assert_eq!(copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", false), None);
+        assert_eq!(
+            copy_key("Chrome_WidgetWin_1", "native-edit-context", false),
+            Some(CopyKey::CtrlInsert)
+        );
+        assert_eq!(
+            copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", true),
+            Some(CopyKey::CtrlShiftF11)
+        );
+        assert_eq!(
+            copy_key("Chrome_WidgetWin_1", "xterm-helper-textarea", false),
+            None
+        );
         assert_eq!(copy_key("ConsoleWindowClass", "", false), None);
         assert_eq!(copy_key("Edit", "", false), Some(CopyKey::CtrlC));
     }
@@ -431,9 +530,19 @@ mod chromium_fixture_tests {
     use super::*;
     #[test]
     fn chromium_virtual_controls_need_copy_even_for_empty_ranges() {
-        for class in ["native-edit-context","xterm-helper-textarea","Chrome_WidgetWin_1"] {
-            let actual=resolve_selection(Selection::Read(String::new()),class,||Ok("FuyuFixture_67289".into()));
-            assert_eq!(actual.as_deref(),Ok("FuyuFixture_67289"),"empty TextPattern in {class}");
+        for class in [
+            "native-edit-context",
+            "xterm-helper-textarea",
+            "Chrome_WidgetWin_1",
+        ] {
+            let actual = resolve_selection(Selection::Read(String::new()), class, || {
+                Ok("FuyuFixture_67289".into())
+            });
+            assert_eq!(
+                actual.as_deref(),
+                Ok("FuyuFixture_67289"),
+                "empty TextPattern in {class}"
+            );
         }
     }
 }

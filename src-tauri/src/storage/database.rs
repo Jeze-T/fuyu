@@ -17,9 +17,16 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::errors::{AppError, AppResult};
 use crate::kb::{self, KbDocument, KbHit, KbStats};
 use crate::memory::{Memory, MemoryAddOutcome};
-use crate::models::chat::{Conversation, MessageHit, MessageStatus, MessageText, StoredMessage};
+use crate::models::chat::{Conversation, MessageHit, MessageStatus, StoredMessage};
 use crate::storage::backup::{Backup, BackupConversation, BackupMessage, ImportReport};
 use crate::storage::{new_id, now_ms};
+
+mod pages;
+mod summary;
+mod turns;
+pub use pages::ConversationCursor;
+pub use summary::SummarySnapshot;
+pub use turns::{AdmittedOutput, TurnTarget};
 
 /// 一步迁移。
 enum Step {
@@ -246,6 +253,37 @@ const MIGRATIONS: &[Step] = &[
             used_count   INTEGER NOT NULL DEFAULT 0
         );",
     ),
+    Step::AddColumn {
+        table: "conversations",
+        column: "history_revision",
+        decl: "INTEGER NOT NULL DEFAULT 0",
+    },
+    Step::AddColumn {
+        table: "messages",
+        column: "generation_kind",
+        decl: "TEXT",
+    },
+    Step::Sql(
+        "CREATE TABLE IF NOT EXISTS turn_admissions (
+            request_id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            target_message_id TEXT,
+            user_message_id TEXT NOT NULL,
+            assistant_message_id TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS turn_admissions_by_reply ON turn_admissions(assistant_message_id);
+        CREATE INDEX IF NOT EXISTS conversations_page ON conversations(pinned DESC, updated_at DESC, id DESC);
+        CREATE TRIGGER IF NOT EXISTS messages_history_insert AFTER INSERT ON messages BEGIN
+            UPDATE conversations SET history_revision = history_revision + 1 WHERE id = new.conversation_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_history_update AFTER UPDATE ON messages BEGIN
+            UPDATE conversations SET history_revision = history_revision + 1 WHERE id = new.conversation_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_history_delete AFTER DELETE ON messages BEGIN
+            UPDATE conversations SET history_revision = history_revision + 1 WHERE id = old.conversation_id;
+        END;",
+    ),
 ];
 
 /// 当前代码期望的库版本。
@@ -258,7 +296,8 @@ pub fn target_version() -> i64 {
 /// 界面上够用（用户基本只看最近的），同时把一次会话加载的图片量封在上界内：
 /// 20 条 × 4 张 × 3 MB ≈ 最多 240 MB 文本 —— 仍然不小，但比「整个会话不限量」
 /// 的几百 MB～1 GB 好得多，而且不会随会话变长继续恶化。
-pub const IMAGE_HISTORY_LIMIT: i64 = 20;
+#[cfg(test)]
+const IMAGE_HISTORY_LIMIT: i64 = 20;
 
 /// 新建会话的默认标题。
 ///
@@ -357,6 +396,7 @@ impl Database {
     ///
     /// 只更新摘要这几列，**不动** `updated_at` —— 摘要是后台压缩产生的，
     /// 不该让一个旧会话因此跳到会话列表最前面。
+    #[cfg(test)]
     pub fn set_conversation_summary(
         &self,
         conversation_id: &str,
@@ -386,6 +426,7 @@ impl Database {
     ///
     /// 代价：很早以前的图片在**界面上**不显示了。模型那边不受影响 ——
     /// 发请求时 `attach_images` 是按 id 直接从库里取的，不经过这条路径。
+    #[cfg(test)]
     pub fn list_messages(&self, conversation_id: &str) -> AppResult<Vec<StoredMessage>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -1043,7 +1084,7 @@ impl Database {
             let mut out = Vec::with_capacity(conversations.len());
             let mut stmt = conn.prepare(
                 "SELECT id, role, content, reasoning, status, error_json,
-                        input_tokens, output_tokens, images_json, created_at
+                        input_tokens, output_tokens, images_json, created_at, provider_id, model_key, generation_kind
                    FROM messages
                   WHERE conversation_id = ?1
                   ORDER BY created_at ASC, rowid ASC",
@@ -1062,6 +1103,9 @@ impl Database {
                         output_tokens: row.get(7)?,
                         images_json: row.get(8)?,
                         created_at: row.get(9)?,
+                        provider_id: row.get(10)?,
+                        model_key: row.get(11)?,
+                        generation_kind: row.get(12)?,
                     })
                 })?;
 
@@ -1080,6 +1124,8 @@ impl Database {
                     created_at: conv.created_at,
                     updated_at: conv.updated_at,
                     summary: conv.summary,
+                    summary_covered_message_id: conv.summary_covered_message_id,
+                    summary_message_count: conv.summary_message_count,
                     messages,
                 });
             }
@@ -1138,7 +1184,7 @@ impl Database {
                         conv.pinned as i64,
                         conv.created_at,
                         conv.updated_at,
-                        conv.summary
+                        ""
                     ],
                 )?;
 
@@ -1147,8 +1193,8 @@ impl Database {
                         "INSERT INTO messages
                            (id, conversation_id, role, content, images_json, reasoning,
                             provider_id, model_key, input_tokens, output_tokens,
-                            status, error_json, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                            status, error_json, created_at, generation_kind)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                         rusqlite::params![
                             m.id,
                             conv.id,
@@ -1156,16 +1202,26 @@ impl Database {
                             m.content,
                             m.images_json,
                             m.reasoning,
-                            conv.provider_id,
-                            conv.model_key,
+                            m.provider_id.as_deref().or_else(|| (m.role == "assistant").then_some(conv.provider_id.as_str())),
+                            m.model_key.as_deref().or_else(|| (m.role == "assistant").then_some(conv.model_key.as_str())),
                             m.input_tokens,
                             m.output_tokens,
                             m.status,
                             m.error_json,
-                            m.created_at
+                            m.created_at,
+                            m.generation_kind,
                         ],
                     )?;
                     report.messages += 1;
+                }
+                if let Some(boundary) = &conv.summary_covered_message_id {
+                    tx.execute(
+                        "UPDATE conversations SET summary = ?2, summary_covered_message_id = ?3,
+                            summary_message_count = (SELECT COUNT(*) FROM messages m JOIN messages b ON b.id = ?3
+                              WHERE m.conversation_id = ?1 AND (m.created_at,m.rowid) <= (b.created_at,b.rowid))
+                         WHERE id = ?1 AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)",
+                        rusqlite::params![conv.id, conv.summary, boundary],
+                    )?;
                 }
                 report.imported += 1;
             }
@@ -1195,7 +1251,6 @@ impl Database {
     // ---------------------------------------------------------------- 消息
 
     /// 落一条消息。返回新消息的 id。
-    #[allow(clippy::too_many_arguments)]
     /// 插一条消息。`images` 是 data URL 列表（只有用户消息会用到）。
     ///
     /// 参数确实偏多，但每一个都对应一列；硬凑成一个结构体只会让调用方
@@ -1240,39 +1295,7 @@ impl Database {
         })
     }
 
-    /// 轻量地取回会话里的消息序列，**不读图片**，供滚动摘要使用。
-    ///
-    /// 为什么不复用 [`Self::list_messages`]：那个会把 `images_json`
-    /// （原始 base64，单张可达数 MB）一起读出来再反序列化，而摘要只需要文字。
-    /// 一个带图的长会话每轮都白读几十 MB —— 这是纯粹的浪费，且随会话变长而恶化。
-    pub fn message_texts(&self, conversation_id: &str) -> AppResult<Vec<MessageText>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, content, (images_json IS NOT NULL)
-                   FROM messages
-                  WHERE conversation_id = ?1
-                  ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let rows = stmt.query_map([conversation_id], |row| {
-                Ok(MessageText {
-                    id: row.get(0)?,
-                    role: row.get(1)?,
-                    content: row.get(2)?,
-                    has_images: row.get::<_, i64>(3)? != 0,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
-    }
-
-    /// 按消息 id 批量取图片（`id → data URL 列表`）。
-    ///
-    /// 前端回传历史时**不带图片字节**，只带 id；这里一次性把它们捞出来，
-    /// 避免每条消息一次查询（N+1）。
+    /// Retrieve attachments for the messages retained in a model request.
     pub fn images_for_ids(&self, ids: &[String]) -> AppResult<HashMap<String, Vec<String>>> {
         let mut out = HashMap::new();
         if ids.is_empty() {
@@ -1311,6 +1334,7 @@ impl Database {
     /// 拆成两条独立语句会有中间失败窗口，留下「消息写进去了、会话时间没更新」
     /// 的不一致状态 —— 表现为新回答不能在侧栏冒到顶部，而且不会报任何错。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn append_assistant_turn(
         &self,
         conversation_id: &str,
@@ -1576,6 +1600,7 @@ fn map_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
 fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
     let error_json: Option<String> = row.get(11)?;
     Ok(StoredMessage {
+        generation_kind: None,
         id: row.get(0)?,
         conversation_id: row.get(1)?,
         role: row.get(2)?,
@@ -1901,6 +1926,8 @@ mod tests {
             created_at: 1,
             updated_at: 2,
             summary: String::new(),
+            summary_covered_message_id: None,
+            summary_message_count: 0,
             messages: vec![],
         });
         db.import_backup(&backup).unwrap();

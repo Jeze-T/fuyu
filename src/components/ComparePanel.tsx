@@ -1,3 +1,4 @@
+import { useWindowDrag } from "../lib/window-drag";
 // 一问多答：同一个问题并发问多个模型，并排看回答。
 //
 // ## 为什么不是「在聊天里一次冒出四条回答」
@@ -71,6 +72,7 @@ function CompareBody() {
   );
 
   const running = results.some((r) => r.streaming);
+  const onDragStart = useWindowDrag();
   const selected = new Set(
     targets.map((t) => `${t.providerId}\u0000${t.modelKey}`),
   );
@@ -85,7 +87,7 @@ function CompareBody() {
 
   return (
     <>
-      <div className="compare-head">
+      <div className="compare-head" onMouseDown={onDragStart}>
         <span className="compare-title">一问多答</span>
         <span className="compare-sub">
           同一个问题并发问多个模型，回答并排显示。对比不会写进聊天记录，

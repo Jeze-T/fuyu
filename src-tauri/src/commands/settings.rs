@@ -1,7 +1,7 @@
 //! 应用信息与全局设置。
 
 use serde::Deserialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::errors::{AppError, AppResult};
 use crate::models::config::AppInfo;
@@ -40,6 +40,9 @@ pub struct SettingsPatch {
     pub remember_window_position: Option<bool>,
     /// 划词助手开关（Alt+Q）。
     pub quick_action_enabled: Option<bool>,
+    pub auto_selection_enabled: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub max_concurrent_generations: Option<usize>,
     /// SearXNG 搜索端点（空串 = 关闭联网搜索）。
     pub web_search_endpoint: Option<String>,
     /// 空字符串表示「不使用代理」。
@@ -383,10 +386,19 @@ fn sanitize_always_allowed(tools: Vec<String>) -> AppResult<Vec<String>> {
 /// 同步执行的话这段 IO 会占着主线程。
 #[tauri::command]
 pub async fn update_settings(
+    app: tauri::AppHandle,
     config: State<'_, ConfigStore>,
     patch: SettingsPatch,
 ) -> AppResult<AppConfig> {
-    config.update(|cfg| {
+    let state = app.state::<crate::state::AppState>();
+    let _settings = state
+        .settings_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let apply_limit = patch.max_concurrent_generations.is_some();
+    let apply_top = patch.always_on_top.is_some();
+    let apply_selection = patch.auto_selection_enabled.is_some();
+    let config_values = config.update(|cfg| {
         if let Some(theme) = patch.theme {
             if !matches!(theme.as_str(), "system" | "light" | "dark") {
                 return Err(AppError::invalid(format!("未知主题：{theme}")));
@@ -410,6 +422,15 @@ pub async fn update_settings(
         }
         if let Some(v) = patch.quick_action_enabled {
             cfg.quick_action_enabled = v;
+        }
+        if let Some(v) = patch.auto_selection_enabled {
+            cfg.auto_selection_enabled = v;
+        }
+        if let Some(v) = patch.always_on_top {
+            cfg.always_on_top = v;
+        }
+        if let Some(v) = patch.max_concurrent_generations {
+            cfg.max_concurrent_generations = v;
         }
         if let Some(endpoint) = patch.web_search_endpoint {
             let trimmed = endpoint.trim().to_string();
@@ -500,7 +521,19 @@ pub async fn update_settings(
         }
         // 改完代理立刻重建 HTTP 客户端，否则要重启才生效。
         Ok(cfg.clone())
-    })
+    })?;
+    if apply_limit {
+        state
+            .scheduler
+            .set_limit(config_values.max_concurrent_generations);
+    }
+    if apply_selection {
+        crate::window::selection::apply_setting(&app)?;
+    }
+    if apply_top {
+        crate::window::manager::apply_always_on_top(&app, config_values.always_on_top)?;
+    }
+    Ok(config_values)
 }
 
 /// 改完代理设置后重建 HTTP 客户端。

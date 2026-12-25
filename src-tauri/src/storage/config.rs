@@ -107,6 +107,10 @@ pub struct Skill {
     pub builtin: bool,
 }
 
+pub const TRANSLATOR_ROLE_ID: &str = "builtin-translator";
+pub const TRANSLATE_SKILL_ID: &str = "builtin-translate";
+pub const EXPLAIN_SKILL_ID: &str = "builtin-explain";
+
 impl Skill {
     /// 内置技能模板。
     ///
@@ -115,12 +119,20 @@ impl Skill {
     pub fn presets() -> Vec<Skill> {
         vec![
             Skill {
-                id: "builtin-translate".to_string(),
+                id: TRANSLATE_SKILL_ID.to_string(),
                 name: "翻译".to_string(),
                 description: "把发来的内容翻成另一种语言，只输出译文".to_string(),
                 prompt: "把用户这条消息的内容翻译成自然、地道的目标语言（未说明时按中英互译）。\
                          只输出译文，不要解释、不要加引号，保留段落结构与代码块。"
                     .to_string(),
+                tools: Vec::new(),
+                builtin: true,
+            },
+            Skill {
+                id: EXPLAIN_SKILL_ID.to_string(),
+                name: "通用解释".to_string(),
+                description: "解释选中的文字或代码".to_string(),
+                prompt: "解释用户给出的文字或代码。先用简明语言说清含义，再说明相关背景和原因。信息不足时指出需要哪些上下文。".to_string(),
                 tools: Vec::new(),
                 builtin: true,
             },
@@ -185,7 +197,7 @@ impl Role {
     pub fn presets() -> Vec<Role> {
         vec![
             Role {
-                id: "builtin-translator".to_string(),
+                id: TRANSLATOR_ROLE_ID.to_string(),
                 name: "翻译官".to_string(),
                 builtin: true,
                 prompt: "你是一名专业翻译。把用户发来的内容翻译成自然、地道的目标语言；\
@@ -270,6 +282,9 @@ pub struct AppConfig {
     pub shortcut: String,
     /// 是否启用划词助手（Alt+Q 取词）。
     pub quick_action_enabled: bool,
+    pub auto_selection_enabled: bool,
+    pub always_on_top: bool,
+    pub max_concurrent_generations: usize,
     /// 划词助手热键。
     pub quick_action_shortcut: String,
     /// 失焦自动隐藏。
@@ -398,6 +413,9 @@ impl Default for AppConfig {
             theme: "system".to_string(),
             shortcut: "Alt+Space".to_string(),
             quick_action_enabled: true,
+            auto_selection_enabled: true,
+            always_on_top: false,
+            max_concurrent_generations: 5,
             quick_action_shortcut: "Alt+Q".to_string(),
             hide_on_blur: true,
             remember_window_position: false,
@@ -469,6 +487,43 @@ impl AppConfig {
         }
     }
 
+    fn restore_required_presets(&mut self) {
+        for role in Role::presets()
+            .into_iter()
+            .filter(|role| role.id == TRANSLATOR_ROLE_ID)
+        {
+            if !self.roles.iter().any(|saved| saved.id == role.id) {
+                self.roles.push(role);
+            }
+        }
+        for skill in Skill::presets()
+            .into_iter()
+            .filter(|skill| matches!(skill.id.as_str(), TRANSLATE_SKILL_ID | EXPLAIN_SKILL_ID))
+        {
+            if !self.skills.iter().any(|saved| saved.id == skill.id) {
+                self.skills.push(skill);
+            }
+        }
+        if self.max_concurrent_generations == 0 {
+            self.max_concurrent_generations = Self::default().max_concurrent_generations;
+        }
+    }
+
+    fn validate_required_presets(&self) -> AppResult<()> {
+        if !self.roles.iter().any(|role| role.id == TRANSLATOR_ROLE_ID) {
+            return Err(AppError::invalid("翻译官角色不能删除"));
+        }
+        for id in [TRANSLATE_SKILL_ID, EXPLAIN_SKILL_ID] {
+            if !self.skills.iter().any(|skill| skill.id == id) {
+                return Err(AppError::invalid("翻译和通用解释技能不能删除"));
+            }
+        }
+        if self.max_concurrent_generations == 0 {
+            return Err(AppError::invalid("并发生成额度必须是正整数"));
+        }
+        Ok(())
+    }
+
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.providers.iter().find(|p| p.id == id)
     }
@@ -493,7 +548,10 @@ impl ConfigStore {
                 // 不接受它。先剥掉，免得一次无关的编辑就把配置判成损坏。
                 let text = text.trim_start_matches('\u{feff}');
                 match serde_json::from_str::<AppConfig>(text) {
-                    Ok(cfg) => cfg,
+                    Ok(mut cfg) => {
+                        cfg.restore_required_presets();
+                        cfg
+                    }
                     Err(e) => recover_from_unusable(&path, &format!("内容不是合法 JSON：{e}")),
                 }
             }
@@ -551,7 +609,10 @@ impl ConfigStore {
                 return Err(e);
             }
         };
-        if let Err(e) = persist(&self.path, &guard) {
+        if let Err(e) = guard
+            .validate_required_presets()
+            .and_then(|()| persist(&self.path, &guard))
+        {
             *guard = snapshot;
             return Err(e);
         }

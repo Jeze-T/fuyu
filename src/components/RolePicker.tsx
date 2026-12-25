@@ -1,5 +1,5 @@
 import { roleLabel } from "../lib/roles";
-import { useChat } from "../stores/chat";
+import { currentConversation, useChat } from "../stores/chat";
 import { useConfig } from "../stores/config";
 
 /**
@@ -14,14 +14,12 @@ import { useConfig } from "../stores/config";
  */
 export function RolePicker() {
   const config = useConfig((s) => s.config);
-  const activeId = useChat((s) => s.activeId);
-  const conversations = useChat((s) => s.conversations);
+  const active = useChat(currentConversation);
   const setConversationRole = useChat((s) => s.setConversationRole);
 
   const roles = config?.roles ?? [];
   if (roles.length === 0) return null;
 
-  const active = conversations.find((c) => c.id === activeId);
   const current = active?.roleId ?? "";
 
   return (

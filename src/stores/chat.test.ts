@@ -1,421 +1,287 @@
-// 聊天 store 的状态机测试。
-//
-// 这些用例守的是这一轮修掉的一批**竞态与静默失败**：它们都很隐蔽
-// （要么丢数据、要么什么都不发生），靠手工点界面很难稳定复现，
-// 所以把 IPC 全部 mock 掉、直接驱动 store。
-//
-// 覆盖点：
-// - 发不出去时 `send` 必须返回 false（输入框据此保住草稿）
-// - 「重试」在注定发不出去时**不能先删掉旧回答**
-// - 并发闸门是同步的（两次提交只会发一次请求）
-// - 结算只清自己那一轮的气泡，不会误删期间新发起的请求
-// - 技能 id 要真的进到请求里（否则「选了技能」只是界面上的假象）
-
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { UiMessage } from "../types";
+import { toUiMessages } from "../lib/chat-state";
+import type { AcceptedTurn, ChatSubmitRequest, Conversation, StoredMessage } from "../types";
 
-const api = {
-  createConversation: vi.fn(),
-  saveUserMessage: vi.fn(),
-  chatSend: vi.fn(),
+const api = vi.hoisted(() => ({
+  chatSubmit: vi.fn(),
+  chatAdmission: vi.fn(),
+  chatTaskState: vi.fn(),
   chatCancel: vi.fn(),
-  deleteMessage: vi.fn(),
   getConversation: vi.fn(),
+  getConversationMetadata: vi.fn(),
   listConversations: vi.fn(),
-  deleteConversation: vi.fn(),
-  generateImage: vi.fn(),
-  appendImageTurn: vi.fn(),
-};
+  setConversationModel: vi.fn(),
+  deleteMessage: vi.fn(),
+}));
 
 vi.mock("../services/api", () => ({ api }));
-vi.mock("../services/events", () => ({
-  onChatEvent: () => () => {},
-  startEventBridge: async () => {},
-}));
-// 摘要等配置项：给一个空配置就够，避免真的去读设置。
-vi.mock("../stores/config", () => ({
-  useConfig: {
-    getState: () => ({ config: null, info: null, loaded: true, error: null }),
-    setState: () => {},
-  },
-  applyTheme: () => {},
-}));
+vi.mock("../services/events", () => ({ onChatEvent: () => () => {} }));
 
-const { CONVERSATION_LIMIT_MAX, useChat } = await import("./chat");
-const { useProviders } = await import("./providers");
+import { useChat } from "./chat";
+import { useDrafts } from "./drafts";
+import { useProviders } from "./providers";
 
 const provider = {
-  id: "deepseek",
-  name: "DeepSeek",
-  baseUrl: "https://api.deepseek.com/v1",
-  models: [{ key: "deepseek-chat", favorite: false }],
-  isPreset: true,
-  hasKey: true,
+  id: "local", name: "Mock", baseUrl: "http://127.0.0.1/v1", isPreset: false, hasKey: false,
+  models: [{ key: "M1", favorite: false }, { key: "M2", favorite: false }],
 };
 
-const conversation = {
-  id: "c1",
-  title: "新对话",
-  providerId: "deepseek",
-  modelKey: "deepseek-chat",
-  systemPrompt: null,
-  pinned: false,
-  createdAt: 1,
-  updatedAt: 1,
-  messageCount: 0,
-  summary: "",
-  summaryMessageCount: 0,
-};
-
-/** 造一条完整的界面消息（字段很多，测试里只想说清关心的那几个）。 */
-function uiMessage(partial: Partial<UiMessage> & Pick<UiMessage, "id" | "role" | "content">): UiMessage {
+function conversation(id: string, modelKey = "M1"): Conversation {
   return {
-    reasoning: "",
-    streaming: false,
-    error: null,
-    cancelled: false,
-    inputTokens: null,
-    outputTokens: null,
-    createdAt: 1,
-    trimmed: 0,
-    summarized: 0,
-    tools: [],
-    images: [],
-    ...partial,
+    id, modelKey, providerId: provider.id, title: id, systemPrompt: null, roleId: null,
+    pinned: false, createdAt: 1, updatedAt: 1, messageCount: 0, summary: "", summaryMessageCount: 0,
   };
 }
 
-function resetStore() {
-  useChat.setState({
-    conversations: [],
-    messages: [],
-    live: {},
-    routes: {},
-    activeId: null,
-    streamingId: null,
-    loadingMessages: false,
-    error: null,
-    toolsEnabled: false,
-    pendingApprovals: [],
-    activeSummary: "",
-    activeSummaryCount: 0,
-    highlightMessageId: null,
-    submitting: false,
-    conversationLimit: 200,
-  });
+function stored(id: string, role: StoredMessage["role"], content: string, conversationId = "A"): StoredMessage {
+  return {
+    id, role, content, conversationId, createdAt: 1, status: "ok", error: null,
+    images: [], reasoning: null, providerId: null, modelKey: null, inputTokens: null, outputTokens: null,
+  };
+}
+
+function accepted(request: ChatSubmitRequest): AcceptedTurn {
+  return {
+    requestId: request.requestId, conversationId: request.conversationId ?? request.newConversationId!,
+    userMessageId: `u-${request.requestId}`, assistantMessageId: `a-${request.requestId}`, targetChanged: false,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  resetStore();
-  api.listConversations.mockResolvedValue([]);
-  useProviders.setState({
-    state: { providers: [provider], defaultProviderId: "deepseek", defaultModelKey: "deepseek-chat" },
-    loading: false,
-    error: null,
-  });
+  vi.resetAllMocks();
+  useChat.setState({ ...useChat.getInitialState(), draftId: crypto.randomUUID(), conversations: [conversation("A"), conversation("B", "M2")] });
+  useDrafts.setState(useDrafts.getInitialState());
+  useProviders.setState({ state: { providers: [provider], defaultProviderId: provider.id, defaultModelKey: "M1" } });
+  api.listConversations.mockResolvedValue([conversation("A"), conversation("B", "M2")]);
+  api.getConversation.mockImplementation(async (id: string) => ({ conversation: conversation(id, id === "B" ? "M2" : "M1"), messages: [], hasOlder: false }));
+  api.chatSubmit.mockImplementation(async (request: ChatSubmitRequest) => accepted(request));
+  api.chatAdmission.mockResolvedValue(null);
+  api.chatTaskState.mockResolvedValue("running");
 });
 
-describe("send 的返回值", () => {
-  it("没有可用模型时返回 false，并把原因写进 error", async () => {
-    useProviders.setState({ state: { providers: [], defaultProviderId: null, defaultModelKey: null } });
-
-    const accepted = await useChat.getState().send("你好");
-
-    expect(accepted).toBe(false);
-    expect(useChat.getState().error).toContain("服务商");
-    expect(api.chatSend).not.toHaveBeenCalled();
+describe("chat admission", () => {
+  it("keeps input when a model or a loaded conversation is unavailable", async () => {
+    useProviders.setState({ state: null });
+    expect(await useChat.getState().send("my question")).toBe(false);
+    expect(useChat.getState().error).toContain("模型");
+    useChat.setState({ activeId: "A", loadingMessages: true });
+    expect(await useChat.getState().send("my question")).toBe(false);
+    expect(api.chatSubmit).not.toHaveBeenCalled();
   });
 
-  it("缺少 API Key 时不发请求，返回 false", async () => {
-    useProviders.setState({
-      state: {
-        providers: [{ ...provider, hasKey: false }],
-        defaultProviderId: "deepseek",
-        defaultModelKey: "deepseek-chat",
-      },
-    });
-
-    const accepted = await useChat.getState().send("你好");
-
-    expect(accepted).toBe(false);
+  it("does not leave an optimistic answer on definitive rejection", async () => {
+    api.chatSubmit.mockRejectedValue({ code: "unauthorized", message: "需要 API Key", retryable: false });
+    expect(await useChat.getState().send("question")).toBe(false);
+    expect(useChat.getState().routes).toEqual({});
+    expect(useChat.getState().live).toEqual({});
     expect(useChat.getState().error).toContain("API Key");
-    expect(api.chatSend).not.toHaveBeenCalled();
   });
 
-  it("会话还在载入时拒绝发送（否则会带着空历史发出去）", async () => {
-    useChat.setState({ loadingMessages: true });
-
-    const accepted = await useChat.getState().send("你好");
-
-    expect(accepted).toBe(false);
-    expect(api.chatSend).not.toHaveBeenCalled();
+  it("blocks double submission into A while independently accepting B", async () => {
+    const wait = deferred<AcceptedTurn>();
+    useChat.setState({ activeId: "A" });
+    api.chatSubmit.mockImplementationOnce(() => wait.promise);
+    const sending = useChat.getState().send("for A", ["data:image/png;base64,AAAA"], "builtin-translate");
+    const requestA = api.chatSubmit.mock.calls[0][0] as ChatSubmitRequest;
+    expect(await useChat.getState().send("duplicate")).toBe(false);
+    await useChat.getState().selectConversation("B");
+    expect(await useChat.getState().send("for B")).toBe(true);
+    wait.resolve(accepted(requestA));
+    expect(await sending).toBe(true);
+    expect(useChat.getState().activeId).toBe("B");
+    expect(requestA).toMatchObject({ conversationId: "A", modelKey: "M1", skillId: "builtin-translate" });
+    expect(api.chatSubmit.mock.calls[1][0]).toMatchObject({ conversationId: "B", modelKey: "M2", content: "for B" });
+    await useChat.getState().cancel();
+    expect(api.chatCancel).toHaveBeenCalledWith(api.chatSubmit.mock.calls[1][0].requestId);
+    expect(api.chatCancel).not.toHaveBeenCalledWith(requestA.requestId);
   });
 
-  it("后端拒收时返回 false，并把乐观气泡标成错误、清干净 streamingId", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.saveUserMessage.mockResolvedValue("m1");
-    api.chatSend.mockRejectedValue(new Error("服务商拒绝了这次请求"));
-
-    const accepted = await useChat.getState().send("你好");
-
-    expect(accepted).toBe(false);
-    const state = useChat.getState();
-    // 收尾必须彻底：streamingId 挂着的话发送按钮会永远停在「停止」。
-    expect(state.streamingId).toBeNull();
-    expect(state.routes).toEqual({});
-    // 已经落库的用户消息**留在界面上**：数据库里有它，界面就不能装作没有，
-    // 否则切走再切回来它会「复活」，看起来像幽灵消息。
-    expect(state.messages.some((m) => m.content === "你好")).toBe(true);
-    const live = Object.values(state.live);
-    expect(live.length).toBe(1);
-    expect(live[0].error).toBeTruthy();
+  it("preallocates a new conversation, retaining the switched-to conversation on acknowledgement", async () => {
+    const wait = deferred<AcceptedTurn>();
+    api.chatSubmit.mockImplementationOnce(() => wait.promise);
+    const savedDraft = useChat.getState().draftId;
+    const sending = useChat.getState().send("first question");
+    const request = api.chatSubmit.mock.calls[0][0] as ChatSubmitRequest;
+    expect(request.newConversationId).toBe(savedDraft);
+    await useChat.getState().selectConversation("B");
+    wait.resolve(accepted(request));
+    expect(await sending).toBe(true);
+    expect(useChat.getState().activeId).toBe("B");
+    expect(useChat.getState().draftId).not.toBe(savedDraft);
   });
 
-  it("成功发出时返回 true，并挂上在飞气泡与路由", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.saveUserMessage.mockResolvedValue("m1");
-    api.chatSend.mockResolvedValue(undefined);
-
-    const accepted = await useChat.getState().send("你好");
-
-    expect(accepted).toBe(true);
-    const state = useChat.getState();
-    expect(state.streamingId).not.toBeNull();
-    expect(Object.keys(state.routes)).toHaveLength(1);
-    expect(state.messages.some((m) => m.content === "你好")).toBe(true);
+  it("uses the persisted receipt if the IPC reply disappears", async () => {
+    api.chatSubmit.mockRejectedValueOnce("missing reply");
+    api.chatAdmission.mockImplementationOnce(async () => accepted(api.chatSubmit.mock.calls[0][0]));
+    expect(await useChat.getState().send("first question")).toBe(true);
+    expect(api.chatAdmission).toHaveBeenCalledWith(api.chatSubmit.mock.calls[0][0].requestId);
+    expect(api.chatSubmit).toHaveBeenCalledTimes(1);
   });
-});
 
-describe("并发闸门", () => {
-  it("第一次提交还卡在 IPC 上时，第二次提交被同步挡住", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.chatSend.mockResolvedValue(undefined);
-
-    // 第一次提交停在「落库」这一步 —— 这正是旧实现最危险的窗口：
-    // `streamingId` 还没设上，第二次提交会挤进来，两条回答都写进数据库，
-    // 但界面上只能看到一条。
-    let releaseSave = () => {};
-    api.saveUserMessage.mockImplementation(
-      () =>
-        new Promise<string>((resolve) => {
-          releaseSave = () => resolve("m1");
-        }),
-    );
-
-    const first = useChat.getState().send("第一条");
-    const second = await useChat.getState().send("第二条");
-
-    expect(second).toBe(false);
-    expect(api.chatSend).not.toHaveBeenCalled();
-
-    releaseSave();
-    expect(await first).toBe(true);
-    expect(api.chatSend).toHaveBeenCalledTimes(1);
-    // 闸门要放开，否则界面会被永久锁死。
-    expect(useChat.getState().submitting).toBe(false);
+  it("clears a recovered task whose terminal event already passed", async () => {
+    api.chatSubmit.mockRejectedValueOnce("missing reply");
+    expect(await useChat.getState().send("first question")).toBe(false);
+    api.chatTaskState.mockResolvedValueOnce(null);
+    expect(await useChat.getState().send("first question")).toBe(true);
+    expect(api.chatSubmit.mock.calls[1][0]).toEqual(api.chatSubmit.mock.calls[0][0]);
+    expect(useChat.getState().routes).toEqual({});
+    expect(useChat.getState().live).toEqual({});
   });
-});
 
-describe("重试前的预检", () => {
-  it("注定发不出去时不会先删掉旧回答", async () => {
-    useChat.setState({
-      messages: [
-        uiMessage({ id: "u1", role: "user", content: "问题", createdAt: 1 }),
-        uiMessage({ id: "a1", role: "assistant", content: "旧回答", createdAt: 2 }),
-      ],
-    });
-    // 模型被切到一个没有 Key 的服务商上。
-    useProviders.setState({
-      state: {
-        providers: [{ ...provider, hasKey: false }],
-        defaultProviderId: "deepseek",
-        defaultModelKey: "deepseek-chat",
-      },
-    });
-
-    await useChat.getState().retry("a1");
-
-    // 关键：旧回答一个字都不能动 —— 以前是先删再发，发不出去就永久丢了。
+  it("sends a retry or edit by stable message ID without an eager delete", async () => {
+    useChat.setState({ activeId: "A", messages: toUiMessages([
+      stored("u", "user", "old question"), stored("a", "assistant", "old answer"),
+    ]) });
+    api.chatSubmit.mockRejectedValue({ code: "invalid_input", message: "模型失效" });
+    await useChat.getState().retry("a");
+    await useChat.getState().editAndResend("u", "edited");
+    expect(api.chatSubmit.mock.calls[0][0]).toMatchObject({ mode: "retry", targetMessageId: "a" });
+    expect(api.chatSubmit.mock.calls[1][0]).toMatchObject({ mode: "editAndResend", targetMessageId: "u", content: "edited" });
     expect(api.deleteMessage).not.toHaveBeenCalled();
-    expect(useChat.getState().messages).toHaveLength(2);
-    expect(useChat.getState().error).toContain("API Key");
+    expect(useChat.getState().messages.map(({ id }) => id)).toEqual(["u", "a"]);
+  });
+
+  it("accepts an image turn without waiting for generation and retries images on the image path", async () => {
+    useChat.setState({ activeId: "A" });
+    const imageReply = { ...stored("image", "assistant", ""), generationKind: "image" as const };
+    const request = deferred<AcceptedTurn>();
+    api.chatSubmit.mockImplementationOnce(() => request.promise);
+    const generation = useChat.getState().generateImage("draw a cat");
+    const draft = api.chatSubmit.mock.calls[0][0] as ChatSubmitRequest;
+    expect(draft).toMatchObject({ mode: "image", content: "draw a cat" });
+    expect(useChat.getState().live.A.queued).toBe(true);
+    request.resolve(accepted(draft));
+    expect(await generation).toBe(true);
+    useChat.setState({ messages: toUiMessages([imageReply]), routes: {} });
+    await useChat.getState().retry("image");
+    expect(api.chatSubmit.mock.calls[1][0]).toMatchObject({ mode: "retryImage", targetMessageId: "image" });
+  });
+
+  it("buffers terminal events arriving before IPC acknowledgement and reads the stored reply", async () => {
+    useChat.setState({ activeId: "A" });
+    const wait = deferred<AcceptedTurn>();
+    api.chatSubmit.mockImplementationOnce(() => wait.promise);
+    const sending = useChat.getState().send("question");
+    const request = api.chatSubmit.mock.calls[0][0] as ChatSubmitRequest;
+    const turn = accepted(request);
+    useChat.getState().handleEvent({ type: "finish", requestId: request.requestId, reason: "stop", seq: 3 });
+    api.getConversation.mockResolvedValueOnce({ conversation: conversation("A"), messages: [stored(turn.assistantMessageId, "assistant", "reply")], hasOlder: false });
+    wait.resolve(turn);
+    expect(await sending).toBe(true);
+    await vi.waitFor(() => expect(useChat.getState().live.A).toBeUndefined());
+    expect(useChat.getState().messages[0].content).toBe("reply");
   });
 });
 
-describe("会话列表上限", () => {
-  it("刷新时把当前上限传给后端（默认 200）", async () => {
-    api.listConversations.mockResolvedValue([]);
+describe("history and draft ownership", () => {
+  it("does not display an earlier load after switching away and back", async () => {
+    const first = deferred<unknown>();
+    api.getConversation.mockImplementationOnce(() => first.promise);
+    const old = useChat.getState().selectConversation("A");
+    await useChat.getState().selectConversation("B");
+    api.getConversation.mockResolvedValueOnce({ conversation: conversation("A"), messages: [stored("new", "user", "current")], hasOlder: false });
+    await useChat.getState().selectConversation("A");
+    first.resolve({ conversation: conversation("A"), messages: [stored("old", "user", "old")], hasOlder: false });
+    await old;
+    expect(useChat.getState().messages[0].content).toBe("current");
+  });
+
+  it("discards an M1 history response received after selecting M2", async () => {
+    useChat.setState({ activeId: "A" });
+    const prior = deferred<Conversation[]>();
+    api.listConversations.mockImplementationOnce(() => prior.promise);
+    const older = useChat.getState().refreshConversations();
+    api.listConversations.mockResolvedValueOnce([conversation("A", "M2"), conversation("B", "M2")]);
+    await useChat.getState().selectModel("local", "M2");
+    prior.resolve([conversation("A"), conversation("B", "M2")]);
+    await older;
+    expect(await useChat.getState().send("M2 question")).toBe(true);
+    expect(api.chatSubmit.mock.calls[0][0]).toMatchObject({ conversationId: "A", modelKey: "M2" });
+  });
+
+  it("can repair the model of a search hit outside the visible history pages", async () => {
+    const old = conversation("older", "removed");
+    api.getConversation.mockResolvedValueOnce({ conversation: old, messages: [], hasOlder: true });
+    await useChat.getState().selectConversation("older", "old-message");
+    await useChat.getState().selectModel("local", "M2");
     await useChat.getState().refreshConversations();
-    expect(api.listConversations).toHaveBeenCalledWith(200);
+    expect(useChat.getState().conversations.some((item) => item.id === old.id)).toBe(false);
+    expect(await useChat.getState().send("continue the old conversation")).toBe(true);
+    expect(api.chatSubmit.mock.calls[0][0]).toMatchObject({ conversationId: old.id, modelKey: "M2" });
   });
 
-  it("「加载更多」会放大上限并重新拉取", async () => {
-    api.listConversations.mockResolvedValue([]);
-    await useChat.getState().loadMoreConversations();
-
-    expect(useChat.getState().conversationLimit).toBe(400);
-    expect(api.listConversations).toHaveBeenLastCalledWith(400);
+  it("keeps off-page detail when a different conversation finishes a model write", async () => {
+    const modelWrite = deferred<void>();
+    const history = deferred<{ conversation: Conversation; messages: StoredMessage[]; hasOlder: boolean }>();
+    api.setConversationModel.mockImplementationOnce(() => modelWrite.promise);
+    api.getConversation.mockImplementationOnce(() => history.promise);
+    useChat.setState({ activeId: "A" });
+    const changing = useChat.getState().selectModel("local", "M2");
+    const opening = useChat.getState().selectConversation("off-page", "old-message");
+    modelWrite.resolve();
+    await changing;
+    history.resolve({ conversation: conversation("off-page"), messages: [], hasOlder: true });
+    await opening;
+    expect(await useChat.getState().send("continue off-page")).toBe(true);
+    expect(api.chatSubmit.mock.calls[0][0]).toMatchObject({ conversationId: "off-page", modelKey: "M1" });
   });
 
-  it("到后端的硬上限就停住，不会无限要", async () => {
-    api.listConversations.mockResolvedValue([]);
-    useChat.setState({ conversationLimit: CONVERSATION_LIMIT_MAX });
-    await useChat.getState().loadMoreConversations();
-
-    // 后端 `clamp(1, 1000)`，要得再多也只会拿到 1000 条。
-    expect(useChat.getState().conversationLimit).toBe(CONVERSATION_LIMIT_MAX);
-  });
-});
-
-describe("结算", () => {
-  it("结算期间新发起的请求不会被误删", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.saveUserMessage.mockResolvedValue("m1");
-    api.chatSend.mockResolvedValue(undefined);
-
-    await useChat.getState().send("第一问");
-    const firstRoute = Object.entries(useChat.getState().routes)[0];
-    const [firstRequestId, firstRouteValue] = firstRoute;
-
-    // 第一轮的终态先到：折叠会把 streamingId 清掉。
+  it("does not replace fresh summary metadata with a late history page", async () => {
+    const old = deferred<{ conversation: Conversation; messages: StoredMessage[]; hasOlder: boolean }>();
+    api.getConversation.mockImplementationOnce(() => old.promise);
+    api.getConversationMetadata.mockResolvedValueOnce({
+      ...conversation("A"), summary: "updated summary", summaryMessageCount: 8,
+    });
+    const loading = useChat.getState().selectConversation("A");
     useChat.getState().handleEvent({
-      type: "finish", requestId: firstRequestId, seq: 100, reason: "stop",
+      type: "summary_updated", requestId: "summary-1", conversationId: "A", seq: 1,
     });
-    expect(useChat.getState().streamingId).toBeNull();
-
-    // 就在结算的两次 IPC 还没跑完时，用户又发了第二条。
-    api.getConversation.mockResolvedValue({
-      conversation, messages: [], summaryPending: false,
-    });
-    const settling = useChat.getState().settleConversation("c1", {
-      requestId: firstRequestId,
-      messageId: firstRouteValue.messageId,
-    });
-
-    await useChat.getState().send("第二问");
-    const secondStreamingId = useChat.getState().streamingId;
-    expect(secondStreamingId).not.toBeNull();
-
-    await settling;
-
-    // 第二轮的气泡和路由必须原封不动地活着。
-    expect(useChat.getState().streamingId).toBe(secondStreamingId);
-    expect(Object.keys(useChat.getState().routes)).toHaveLength(1);
-    expect(useChat.getState().routes[firstRequestId]).toBeUndefined();
+    await vi.waitFor(() => expect(useChat.getState().activeSummary).toBe("updated summary"));
+    old.resolve({ conversation: conversation("A"), messages: [], hasOlder: false });
+    await loading;
+    expect(useChat.getState().activeSummaryCount).toBe(8);
   });
 
-  it("技能 id 真的进到请求里（否则「选了技能」只是界面上的假象）", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.saveUserMessage.mockResolvedValue("m1");
-    api.chatSend.mockResolvedValue("rid");
-
-    await useChat.getState().send("帮我审一下这段代码", [], "mine-review");
-    expect(api.chatSend).toHaveBeenCalledWith(
-      expect.objectContaining({ skillId: "mine-review" }),
-    );
-
-    // 不选技能时要显式传 null（而不是漏掉这个字段）。
-    // 先把上一轮的「在飞」状态清掉 —— 否则并发闸门会直接拦住第二次发送，
-    // 那时断言的是闸门而不是技能字段（这一条我第一次就写错了）。
-    useChat.setState({ streamingId: null, submitting: false, routes: {} });
-    await useChat.getState().send("普通提问");
-    expect(api.chatSend).toHaveBeenLastCalledWith(
-      expect.objectContaining({ skillId: null }),
-    );
-  });
-});
-
-describe("文生图", () => {
-  /** 造一个最小可用的图片响应。 */
-  const image = {
-    dataUrl: "data:image/png;base64,QUJD",
-    mime: "image/png",
-    bytes: 3,
-    model: "gpt-image-1",
-    prompt: "一只猫",
-    revisedPrompt: null,
-  };
-
-  it("成功后把「提问 + 带图回答」写进会话，并重新读一次", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.generateImage.mockResolvedValue(image);
-    api.appendImageTurn.mockResolvedValue({
-      userMessageId: "u1",
-      assistantMessageId: "a1",
-    });
-    api.getConversation.mockResolvedValue({ conversation, messages: [] });
-    useChat.setState({
-      activeId: conversation.id,
-      submitting: false,
-      streamingId: null,
-    });
-
-    const ok = await useChat.getState().generateImage("一只猫");
-
-    expect(ok).toBe(true);
-    expect(api.generateImage).toHaveBeenCalledWith("一只猫", null);
-    // 图片数据必须是**后端返回的那份**（本地不拼图、不猜格式）
-    expect(api.appendImageTurn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        conversationId: conversation.id,
-        prompt: "一只猫",
-        image: "data:image/png;base64,QUJD",
-        model: "gpt-image-1",
-      }),
-    );
-    // 写完之后要重新读会话，否则界面上看不到新图
-    expect(api.getConversation).toHaveBeenCalledWith(conversation.id);
-    // 收尾必须干净，否则「发送」按钮会一直停在被挡住的状态
-    expect(useChat.getState().submitting).toBe(false);
+  it("loads the next page using the last visible conversation as a cursor", async () => {
+    useChat.setState({ hasMoreConversations: true });
+    api.listConversations.mockResolvedValueOnce([conversation("C")]);
+    await useChat.getState().loadMoreConversations();
+    expect(api.listConversations).toHaveBeenCalledWith(100, conversation("B", "M2"));
+    expect(useChat.getState().conversations.map(({ id }) => id)).toEqual(["A", "B", "C"]);
   });
 
-  it("没有会话时先建一个再画", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.generateImage.mockResolvedValue(image);
-    api.appendImageTurn.mockResolvedValue({
-      userMessageId: "u1",
-      assistantMessageId: "a1",
-    });
-    api.getConversation.mockResolvedValue({ conversation, messages: [] });
-    useChat.setState({ activeId: null, submitting: false, streamingId: null });
-
-    const ok = await useChat.getState().generateImage("一只猫");
-    expect(ok).toBe(true);
-    expect(api.createConversation).toHaveBeenCalled();
-    expect(api.appendImageTurn).toHaveBeenCalledWith(
-      expect.objectContaining({ conversationId: conversation.id }),
-    );
+  it("reserves references for A during admission, then releases only A's rejected snapshot", () => {
+    const drafts = useDrafts.getState();
+    drafts.addReference({ captureId: "X", text: "X" });
+    expect(drafts.reserveReferences("A").map(({ captureId }) => captureId)).toEqual(["X"]);
+    drafts.addReference({ captureId: "Y", text: "Y" });
+    expect(drafts.reserveReferences("B").map(({ captureId }) => captureId)).toEqual(["Y"]);
+    drafts.settleReferences("A", false);
+    drafts.settleReferences("B", true);
+    expect(drafts.reserveReferences("C").map(({ captureId }) => captureId)).toEqual(["X"]);
   });
 
-  it("生成失败时报错，且**不**往会话里写半条", async () => {
-    api.createConversation.mockResolvedValue(conversation);
-    api.generateImage.mockRejectedValue(new Error("额度用完了"));
-    useChat.setState({
-      activeId: conversation.id,
-      submitting: false,
-      streamingId: null,
-    });
-
-    const ok = await useChat.getState().generateImage("一只猫");
-
-    expect(ok).toBe(false);
-    expect(api.appendImageTurn).not.toHaveBeenCalled();
-    expect(useChat.getState().error).toContain("额度用完了");
-    expect(useChat.getState().submitting).toBe(false);
-  });
-
-  it("空描述不发请求；发送中不让插队", async () => {
-    useChat.setState({ submitting: false, streamingId: null });
-    expect(await useChat.getState().generateImage("   ")).toBe(false);
-    expect(api.generateImage).not.toHaveBeenCalled();
-
-    // 有一轮在飞时画图要被挡住（两条请求会抢同一个会话的更新时间）
-    useChat.setState({ streamingId: "某条在飞的消息" });
-    expect(await useChat.getState().generateImage("一只猫")).toBe(false);
-    expect(api.generateImage).not.toHaveBeenCalled();
-    expect(useChat.getState().error).toContain("正在发送或生成");
-    useChat.setState({ streamingId: null });
+  it("keeps newer draft edits and removes only accepted references", () => {
+    const drafts = useDrafts.getState();
+    drafts.update("A", "text", "submitted text");
+    drafts.update("A", "images", [{ id: "1", url: "same-image" }]);
+    drafts.update("B", "text", "other conversation");
+    const snapshot = useDrafts.getState().conversations.A;
+    drafts.addReference({ captureId: "1", text: "same" });
+    drafts.addReference({ captureId: "2", text: "same" });
+    drafts.update("A", "text", "new text");
+    drafts.update("A", "images", [{ id: "1", url: "same-image" }, { id: "2", url: "same-image" }]);
+    drafts.clearAccepted("A", snapshot);
+    drafts.removeReference("1");
+    expect(useDrafts.getState().conversations.A).toMatchObject({ text: "new text", images: [{ id: "2", url: "same-image" }] });
+    expect(useDrafts.getState().conversations.B.text).toBe("other conversation");
+    expect(useDrafts.getState().references).toEqual([{ captureId: "2", text: "same" }]);
   });
 });

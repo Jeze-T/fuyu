@@ -13,7 +13,9 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::errors::{AppError, AppResult};
-use crate::storage::database::Database;
+use crate::models::chat::{ChatSubmitRequest, TurnMode};
+use crate::state::AppState;
+use crate::storage::database::{Database, TurnTarget};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,8 +32,11 @@ pub struct AdoptedTurn {
 /// 为什么带上服务商与模型：写进去之后它看起来就是一条正常的回答，
 /// 而界面上会显示它是哪个模型答的（与其他回答一致）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn adopt_answer(
     db: State<'_, Database>,
+    state: State<'_, AppState>,
+    request_id: String,
     conversation_id: String,
     question: String,
     answer: String,
@@ -40,46 +45,41 @@ pub async fn adopt_answer(
 ) -> AppResult<AdoptedTurn> {
     let question = question.trim();
     let answer = answer.trim();
-    if answer.is_empty() {
-        return Err(AppError::invalid("这一路没有内容，没什么可采用的"));
+    if request_id.trim().is_empty()
+        || request_id.len() > 128
+        || question.is_empty()
+        || answer.is_empty()
+    {
+        return Err(AppError::invalid("需要有效请求和完整的对比问答"));
     }
-    if db.get_conversation(&conversation_id)?.is_none() {
-        return Err(AppError::invalid("会话不存在了（可能已被删除）"));
-    }
-
-    // 问题为空时只写回答：有些对比是拿「同一个问题」反复试的，
-    // 而问题可能已经被用户删掉了。不硬造一条空提问。
-    let user_message_id = if question.is_empty() {
-        String::new()
-    } else {
-        db.insert_message(
-            &conversation_id,
-            "user",
-            question,
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?
+    let request = ChatSubmitRequest {
+        conversation_id: Some(conversation_id.clone()),
+        new_conversation_id: None,
+        request_id,
+        mode: TurnMode::Adopt,
+        target_message_id: None,
+        content: question.to_owned(),
+        images: vec![],
+        provider_id: provider_id.clone(),
+        model_key: model_key.clone(),
+        skill_id: None,
+        enable_tools: false,
     };
-    let assistant_message_id = db.insert_message(
-        &conversation_id,
-        "assistant",
-        answer,
-        &[],
-        None,
-        Some(&provider_id),
-        Some(&model_key),
-        None,
-        None,
-    )?;
-    // 会话列表按更新时间排序，写进新内容就该冒到最上面
-    db.touch_conversation_only(&conversation_id)?;
-
+    let _access = state.scheduler.write(&conversation_id)?;
+    let accepted = match db.replay_turn(&request)? {
+        Some(accepted) => accepted,
+        None => db.admit_turn(
+            &TurnTarget {
+                conversation_id: &conversation_id,
+                provider_id: &provider_id,
+                model_key: &model_key,
+            },
+            &request,
+            Some(answer),
+        )?,
+    };
     Ok(AdoptedTurn {
-        user_message_id,
-        assistant_message_id,
+        user_message_id: accepted.user_message_id,
+        assistant_message_id: accepted.assistant_message_id,
     })
 }

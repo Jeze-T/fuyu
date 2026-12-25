@@ -9,7 +9,7 @@ use crate::commands::window::HIDE_PENDING;
 use crate::storage::config::{AppConfig, ConfigStore};
 
 /// 悬浮模式下的窗口尺寸：一条输入栏 + 几行回答。
-pub const FLOATING_WIDTH: f64 = 560.0;
+pub const FLOATING_WIDTH: f64 = 480.0;
 pub const FLOATING_HEIGHT: f64 = 268.0;
 
 /// 等前端播完退场动画的上限。
@@ -27,6 +27,7 @@ pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
 /// 动画完全由前端用 `transform` / `opacity` 驱动，后端**不**参与逐帧移动：
 /// 每一帧都调 `set_position` 会走系统窗口管理器，抖动且昂贵。
 pub fn show_and_focus(window: &WebviewWindow) {
+    HIDE_PENDING.store(false, Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     force_rounded_corners(window);
 
@@ -40,7 +41,7 @@ pub fn show_and_focus(window: &WebviewWindow) {
     // 1) 抑制「程序化 show 之后立刻到来的 blur」——否则会被失焦隐藏逻辑
     //    立刻又把窗口藏起来，表现为「按了快捷键窗口一闪而过」；
     // 2) 播放入场动画。
-    let _ = window.emit("window-shown", true);
+    let _ = window.emit_to(window.label(), "window-shown", true);
 }
 
 /// 快捷键 / 托盘左键的语义：可见且聚焦 → 隐藏；否则 → 显示。
@@ -59,10 +60,26 @@ pub fn toggle<M: Manager<Wry>>(app: &M) {
     }
 }
 
+#[cfg(windows)]
+pub fn foreground_belongs_to_app() -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_belongs_to_app() -> bool {
+    false
+}
+
 /// 交给前端播退场动画，并挂一个兜底定时器。
 pub fn hide_with_animation(window: &WebviewWindow) {
-    let _ = window.emit("window-prepare-hide", true);
     arm_hide_fallback(window);
+    let _ = window.emit_to(window.label(), "window-prepare-hide", true);
 }
 
 fn arm_hide_fallback(window: &WebviewWindow) {
@@ -81,6 +98,15 @@ fn arm_hide_fallback(window: &WebviewWindow) {
             }
         });
     });
+}
+
+pub fn apply_always_on_top(app: &tauri::AppHandle, enabled: bool) -> crate::errors::AppResult<()> {
+    if let Some(window) = main_window(app) {
+        window
+            .set_always_on_top(enabled)
+            .map_err(|error| crate::errors::AppError::internal(format!("切换置顶失败：{error}")))?;
+    }
+    Ok(())
 }
 
 /// 切换悬浮 / 完整模式，并按当前显示器重新居中。

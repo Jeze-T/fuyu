@@ -20,6 +20,7 @@ import { resolveOutgoing } from "../lib/skills";
 import { useConfig } from "../stores/config";
 import { useCompare } from "../stores/compare";
 import { useChat } from "../stores/chat";
+import { emptyDraft, useDrafts, type DraftImage } from "../stores/drafts";
 import { useUi } from "../stores/ui";
 import { ModelPicker } from "./ModelPicker";
 import { RolePicker } from "./RolePicker";
@@ -65,13 +66,16 @@ function openComparePanel() {
 }
 
 export function Composer() {
-  const [text, setText] = useState("");
-  /** 待发送的图片（data URL）。 */
-  const [attachments, setAttachments] = useState<string[]>([]);
-  /** 这次用什么技能（一次性，发完就清）。 */
-  const [pendingSkillId, setPendingSkillId] = useState<string | null>(null);
-  /** 待发送的文本类文件（内容已经读成字符串）。 */
-  const [files, setFiles] = useState<Attachment[]>([]);
+  const draftKey = useChat((s) => s.activeId ?? s.draftId);
+  const draft = useDrafts((s) => s.conversations[draftKey] ?? emptyDraft);
+  const allReferences = useDrafts((s) => s.references);
+  const references = allReferences.filter((item) => !item.reservedBy || item.reservedBy === draftKey);
+  const { text, images: attachments, files, skillId: pendingSkillId } = draft;
+  const update = useDrafts.getState().update;
+  const setText = (value: string) => update(draftKey, "text", value);
+  const setAttachments = (value: (previous: DraftImage[]) => DraftImage[]) => update(draftKey, "images", value);
+  const setFiles = (value: (previous: Attachment[]) => Attachment[]) => update(draftKey, "files", value);
+  const setPendingSkillId = (value: string | null) => update(draftKey, "skillId", value);
   const [dragging, setDragging] = useState(false);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const send = useChat((s) => s.send);
@@ -83,7 +87,6 @@ export function Composer() {
   const toolsEnabled = useChat((s) => s.toolsEnabled);
   const setToolsEnabled = useChat((s) => s.setToolsEnabled);
   const expanded = useUi((s) => s.expanded);
-  const injectedInput = useUi((s) => s.injectedInput);
 
   // 与 MessageList 用同一套「可见消息」口径，否则「重新生成」按钮会在
   // 流式刚结束、数据库还没回读的那一小段时间里错误地消失。
@@ -101,8 +104,8 @@ export function Composer() {
   // 以前用的是全局 `streamingId`：在 A 里生成、切到 B，B 的输入框也显示
   // 「停止」、而且发不出消息；点一下「停止」反而把 A 的生成杀掉了。
   const busy = useMemo(
-    () => Object.values(routes).some((route) => route.conversationId === activeId),
-    [routes, activeId],
+    () => Object.values(routes).some((route) => route.conversationId === draftKey),
+    [routes, draftKey],
   );
 
   // 输入框高度跟着内容长，但不无上限地长。
@@ -122,13 +125,11 @@ export function Composer() {
     focusComposer(areaRef.current, useUi.getState().settingsOpen, useCompare.getState().open);
   }, [phase]);
 
-  // 划词取词：把抓到的文本追加进输入框（已有草稿则换行追加）。
   useEffect(() => {
-    if (injectedInput == null) return;
-    setText((prev) => (prev.trim() ? `${prev}\n${injectedInput}` : injectedInput));
-    useUi.getState().consumeInjectedInput();
-    focusComposer(areaRef.current, useUi.getState().settingsOpen, useCompare.getState().open);
-  }, [injectedInput]);
+    if (references.length > 0) {
+      focusComposer(areaRef.current, useUi.getState().settingsOpen, useCompare.getState().open);
+    }
+  }, [references.length]);
 
   /**
    * 收下粘贴 / 拖进来的图片。
@@ -166,7 +167,8 @@ export function Composer() {
       (url): url is string => url !== null,
     );
     if (urls.length > 0) {
-      setAttachments((prev) => [...prev, ...urls].slice(0, MAX_IMAGES));
+      const next = urls.map((url) => ({ url, id: crypto.randomUUID() }));
+      setAttachments((prev) => [...prev, ...next].slice(0, MAX_IMAGES));
     }
     if (images.length > accepted.length) {
       useUi.getState().pushNotice(`一条消息最多 ${MAX_IMAGES} 张图片`);
@@ -264,31 +266,27 @@ export function Composer() {
     if (accepted.length > 0) setFiles((prev) => [...prev, ...accepted]);
   };
 
+  const savedSubmission = useDrafts((state) => state.submissions[draftKey]);
+  const canSend = Boolean(savedSubmission || text.trim() || attachments.length || files.length || references.length);
   const submit = async () => {
-    if (busy) return;
-    if (!text.trim() && attachments.length === 0 && files.length === 0) return;
-
-    // 附件（文本文件）拼进正文：这样它天然进入历史、也会被持久化，
-    // 不需要给数据库加字段。
-    const value = buildMessage(text, files);
-    const images = attachments;
-
-    // 技能：斜杠命令与下拉框的选择合成为一个结果（见 `lib/skills.ts`）。
-    // 放在这里而不是 store 里：`/翻译` 是输入框的语法，store 不该认识它。
-    const outgoing = resolveOutgoing(text, skills, pendingSkillId);
-
-    // **确认发出去了才清空草稿。**
-    //
-    // 以前是先清再发：后端一旦拒收（图片格式不对、还没配 API Key、
-    // 历史超过 200 条…），用户辛苦打的字和贴的图一起消失，
-    // 而提示还可能在别的地方 —— 他连「为什么没了」都不知道。
-    const accepted = await send(outgoing.text === text ? value : outgoing.text, images, outgoing.skillId);
-    if (accepted) {
-      setText("");
-      setAttachments([]);
-      setFiles([]);
-      // 技能是一次性的：用掉就清掉，否则下一条消息会莫名其妙继续用它
-      setPendingSkillId(null);
+    const chat = useChat.getState();
+    if (busy || !canSend || (chat.activeId ?? chat.draftId) !== draftKey ||
+        chat.loadingMessages || Object.values(chat.routes).some((route) => route.conversationId === draftKey)) return;
+    const drafts = useDrafts.getState();
+    let submission = drafts.submissions[draftKey];
+    if (!submission) {
+      const reserved = drafts.reserveReferences(draftKey);
+      const outgoing = resolveOutgoing(text, skills, pendingSkillId);
+      const quoted = reserved.map((reference) => reference.text.split("\n").map((line) => `> ${line}`).join("\n"));
+      const content = buildMessage([...quoted, outgoing.text].filter(Boolean).join("\n\n"), files);
+      submission = { draft, content, skillId: outgoing.skillId };
+      drafts.retainSubmission(draftKey, submission);
+    }
+    const accepted = await send(submission.content, submission.draft.images.map(({ url }) => url), submission.skillId);
+    if (accepted) drafts.clearAccepted(draftKey, submission.draft);
+    if (accepted || !useChat.getState().submissionUncertain(draftKey)) {
+      drafts.settleReferences(draftKey, accepted);
+      drafts.releaseSubmission(draftKey);
     }
   };
 
@@ -309,7 +307,6 @@ export function Composer() {
   };
 
   const lastIsAssistant = messages[messages.length - 1]?.role === "assistant";
-  const canSend = text.trim().length > 0 || attachments.length > 0 || files.length > 0;
 
   return (
     <div
@@ -386,8 +383,8 @@ export function Composer() {
 
       {attachments.length > 0 ? (
         <div className="attachment-row">
-          {attachments.map((url, index) => (
-            <div className="attachment" key={`${index}-${url.slice(-16)}`}>
+          {attachments.map(({ id, url }, index) => (
+            <div className="attachment" key={id}>
               <img src={url} alt={`待发送图片 ${index + 1}`} />
               <button
                 className="attachment-remove"
@@ -398,6 +395,20 @@ export function Composer() {
               >
                 ×
               </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {references.length > 0 ? (
+        <div className="selection-references" aria-label="待发送引用">
+          {references.map(({ captureId, text, reservedBy }) => (
+            <div className="selection-reference" key={captureId}>
+              <details>
+                <summary>{text.split("\n")[0]}</summary>
+                <blockquote>{text}</blockquote>
+              </details>
+              <button type="button" title="移除引用" disabled={Boolean(reservedBy)} onClick={() => useDrafts.getState().removeReference(captureId)}>×</button>
             </div>
           ))}
         </div>
@@ -440,7 +451,7 @@ export function Composer() {
             }
             // 画图要等几秒到几十秒；等待期间 `submitting` 会挡住再次发送
             void generateImage(text).then((ok) => {
-              if (ok) setText("");
+              if (ok) useDrafts.getState().update(draftKey, "text", (current) => current === text ? "" : current);
             });
           }}
         >
@@ -456,7 +467,7 @@ export function Composer() {
             disabled={!canSend}
             onClick={() => void submit()}
           >
-            发送
+            {savedSubmission ? "确认发送" : "发送"}
           </button>
         )}
       </div>

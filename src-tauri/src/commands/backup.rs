@@ -75,7 +75,12 @@ pub async fn export_history(
 /// `tauri-plugin-fs` + 权限配置并不划算。体积上限由
 /// [`backup::MAX_BACKUP_BYTES`] 把关。
 #[tauri::command]
-pub async fn import_history(db: State<'_, Database>, json: String) -> AppResult<ImportReport> {
+pub async fn import_history(
+    db: State<'_, Database>,
+    state: State<'_, crate::state::AppState>,
+    json: String,
+) -> AppResult<ImportReport> {
+    let _access = state.scheduler.write("import-history")?;
     let data = backup::parse(&json)?;
     db.import_backup(&data)
 }

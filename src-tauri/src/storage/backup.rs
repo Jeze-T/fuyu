@@ -51,6 +51,10 @@ pub struct BackupConversation {
     pub updated_at: i64,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_covered_message_id: Option<String>,
+    #[serde(default)]
+    pub summary_message_count: i64,
     #[serde(default)]
     pub messages: Vec<BackupMessage>,
 }
@@ -78,6 +82,12 @@ pub struct BackupMessage {
     pub images_json: Option<String>,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_kind: Option<String>,
 }
 
 fn default_status() -> String {

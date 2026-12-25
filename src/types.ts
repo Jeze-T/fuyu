@@ -56,6 +56,9 @@ export interface AppConfig {
   rememberWindowPosition: boolean;
   /** 划词助手开关（Alt+Q）。 */
   quickActionEnabled: boolean;
+  autoSelectionEnabled: boolean;
+  alwaysOnTop: boolean;
+  maxConcurrentGenerations: number;
   quickActionShortcut: string;
   /** SearXNG 搜索端点；留空表示不启用联网搜索。 */
   webSearchEndpoint: string | null;
@@ -166,24 +169,6 @@ ull = 仓库还没有发布过版本。 */
   checkedAt: number;
 }
 
-/** 一次文生图的结果。 */
-export interface GeneratedImage {
-  /** data:image/png;base64,...，直接能放进消息的图片字段。 */
-  dataUrl: string;
-  mime: string;
-  bytes: number;
-  model: string;
-  prompt: string;
-  /** 服务商回写的、它实际用的提示词。 */
-  revisedPrompt: string | null;
-}
-
-/** 把生成的图片写进会话的结果。 */
-export interface AdoptedImage {
-  userMessageId: string;
-  assistantMessageId: string;
-}
-
 /** 技能：一次性的任务指令，只作用于当前这条消息。 */
 export interface SkillPreset {
   id: string;
@@ -206,6 +191,42 @@ export interface CompareTarget {
 export interface AdoptedTurn {
   userMessageId: string;
   assistantMessageId: string;
+}
+
+export type SelectionAction = "ask" | "explain" | "translate";
+
+export interface CaptureStart {
+  captureId: string;
+  trigger: "manual" | "automatic";
+}
+
+export interface CaptureResult extends CaptureStart {
+  text: string | null;
+  error: AppError | null;
+}
+
+export type TurnMode = "send" | "retry" | "editAndResend" | "image" | "retryImage";
+
+export interface ChatSubmitRequest {
+  requestId: string;
+  conversationId: string | null;
+  newConversationId: string | null;
+  mode: TurnMode;
+  targetMessageId?: string;
+  content?: string;
+  images?: string[];
+  providerId: string;
+  modelKey: string;
+  skillId?: string | null;
+  enableTools?: boolean;
+}
+
+export interface AcceptedTurn {
+  requestId: string;
+  conversationId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  targetChanged: boolean;
 }
 
 export interface Conversation {
@@ -351,6 +372,7 @@ export interface StoredMessage {
   error: AppError | null;
   /** 图片的 data URL（只有用户消息可能有）。 */
   images: string[];
+  generationKind?: "image";
 }
 
 export interface MessageHit {
@@ -388,6 +410,7 @@ export function isAppError(value: unknown): value is AppError {
 /** Rust `ChatEvent`：`#[serde(tag = "type", rename_all = "snake_case")]`。 */
 export type ChatEvent =
   | { type: "start"; requestId: string }
+  | { type: "queued"; requestId: string }
   | { type: "delta"; requestId: string; text: string }
   | { type: "reasoning_delta"; requestId: string; text: string }
   | {
@@ -402,8 +425,6 @@ export type ChatEvent =
       type: "summary_updated";
       requestId: string;
       conversationId: string;
-      summary: string;
-      coveredMessages: number;
     }
   | {
       type: "usage";
@@ -473,6 +494,8 @@ export interface UiMessage {
   reasoning: string;
   /** 正在接收增量。 */
   streaming: boolean;
+  queued?: boolean;
+  generationKind?: "image";
   /** 出错信息（若有）。 */
   error: AppError | null;
   /** 是否被用户取消。 */
