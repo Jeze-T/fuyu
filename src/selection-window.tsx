@@ -2,15 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 
+import { SelectionTranslation, type TranslationView } from "./components/SelectionTranslation";
 import { describeError } from "./lib/errors";
 import { api } from "./services/api";
 import { onChatEvent, startEventBridge } from "./services/events";
-import type { AppError, CaptureResult, SelectionAction } from "./types";
+import type { AppError, CaptureResult, SelectionAction, SelectionTranslationStart } from "./types";
 import "./styles/selection.css";
 
 type Card =
   | { mode: "actions"; captureId: string }
-  | { mode: "translation"; requestId: string; text: string; status: string; pinned: boolean };
+  | ({ mode: "translation" } & TranslationView);
 
 function SelectionWindow() {
   const [card, setCard] = useState<Card | null>(null);
@@ -38,9 +39,13 @@ function SelectionWindow() {
         setBusy(false);
         setCard({ mode: "actions", captureId: payload.captureId });
       }, { target: "selection" }),
-      listen<[string, string]>("selection-translation", ({ payload }) => {
-        currentCapture.current = payload[0];
-        setCard({ mode: "translation", requestId: payload[1], text: "", status: "等待翻译…", pinned: false });
+      listen<SelectionTranslationStart>("selection-translation", ({ payload }) => {
+        const { captureId, requestId, source, lookupWord } = payload;
+        currentCapture.current = captureId;
+        setCard({ mode: "translation", requestId, source, lookupWord, text: "", status: "等待翻译…", pinned: false });
+      }, { target: "selection" }),
+      listen<string>("selection-translation-closed", ({ payload: requestId }) => {
+        setCard((current) => current?.mode === "translation" && current.requestId === requestId ? null : current);
       }, { target: "selection" }),
       listen<[string, AppError]>("selection-translation-error", ({ payload }) => {
         setCard((current) => current?.mode === "translation" && current.requestId === payload[0]
@@ -49,7 +54,7 @@ function SelectionWindow() {
       }, { target: "selection" }),
     ]);
     void listeners.then(() => api.selectionReady()).catch((error) => {
-      setCard({ mode: "translation", requestId: "", text: "", status: describeError(error), pinned: false });
+      setCard({ mode: "translation", requestId: "", source: "", lookupWord: null, text: "", status: describeError(error), pinned: false });
     });
     return () => {
       unsubscribe();
@@ -75,7 +80,6 @@ function SelectionWindow() {
 
   if (!card) return null;
   if (card.mode === "translation") {
-    const pinLabel = card.pinned ? "取消固定译文" : "固定译文";
     const togglePin = async () => {
       const pinned = !card.pinned;
       try {
@@ -89,20 +93,7 @@ function SelectionWindow() {
           : current);
       }
     };
-    return (
-      <main className="translation">
-        <header>
-          <strong>翻译</strong>
-          {card.requestId ? (
-            <button type="button" title={pinLabel} aria-label={pinLabel} aria-pressed={card.pinned} onClick={() => void togglePin()}>↑</button>
-          ) : null}
-        </header>
-        <div className="translation-content" aria-live="polite">
-          {card.text}
-          {card.status ? <p role="status">{card.status}</p> : null}
-        </div>
-      </main>
-    );
+    return <SelectionTranslation key={card.requestId} card={card} togglePin={() => void togglePin()} />;
   }
 
   return (

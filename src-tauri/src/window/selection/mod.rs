@@ -1,5 +1,6 @@
 //! Selection owns capture IDs, a bounded pending queue and the action window.
 
+mod dictionary;
 #[cfg(windows)]
 mod listener;
 #[cfg(any(windows, test))]
@@ -35,6 +36,7 @@ struct Capture {
 struct Translation {
     id: String,
     cancellation: tokio_util::sync::CancellationToken,
+    lookup_word: Option<String>,
     pinned: bool,
 }
 
@@ -61,9 +63,19 @@ struct CaptureResult<'a> {
     error: Option<&'a AppError>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranslationStart<'a> {
+    capture_id: &'a str,
+    request_id: &'a str,
+    source: &'a str,
+    lookup_word: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub struct Selection {
     state: Mutex<SelectionState>,
+    dictionary: dictionary::Dictionary,
     #[cfg(windows)]
     listener: Mutex<Option<listener::Listener>>,
 }
@@ -316,6 +328,7 @@ fn close(app: &AppHandle) {
     };
     if let Some(card) = translation {
         card.cancellation.cancel();
+        let _ = app.emit_to(LABEL, "selection-translation-closed", card.id);
     }
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.hide();
@@ -326,7 +339,10 @@ pub fn allows_command(label: &str, command: &str) -> bool {
     label == LABEL
         && matches!(
             command,
-            "selection_ready" | "selection_action" | "selection_pin_translation"
+            "selection_ready"
+                | "selection_action"
+                | "selection_pin_translation"
+                | "selection_lookup_pronunciations"
         )
 }
 
@@ -419,8 +435,18 @@ pub fn selection_action(
         }
         Action::Translate => {
             let request_id = new_id("translate_");
+            let lookup_word = dictionary::english_word(&text);
             window
-                .emit_to(LABEL, "selection-translation", (&id, &request_id))
+                .emit_to(
+                    LABEL,
+                    "selection-translation",
+                    TranslationStart {
+                        capture_id: &id,
+                        request_id: &request_id,
+                        source: &text,
+                        lookup_word: lookup_word.as_deref(),
+                    },
+                )
                 .map_err(|error| AppError::internal(format!("无法打开翻译卡片：{error}")))?;
             let cancellation = tokio_util::sync::CancellationToken::new();
             selection
@@ -430,6 +456,7 @@ pub fn selection_action(
                 .translation = Some(Translation {
                 id: request_id.clone(),
                 cancellation: cancellation.clone(),
+                lookup_word,
                 pinned: false,
             });
             show_at(&window, origin, true);
@@ -453,6 +480,38 @@ pub fn selection_action(
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn selection_lookup_pronunciations(
+    window: WebviewWindow,
+    request_id: String,
+) -> AppResult<Option<Vec<dictionary::Pronunciation>>> {
+    verify_window(&window)?;
+    let app = window.app_handle();
+    let selection = app.state::<Selection>();
+    let (word, cancellation) = {
+        let state = selection
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let card = state
+            .translation
+            .as_ref()
+            .filter(|card| card.id == request_id)
+            .ok_or_else(|| AppError::invalid("译文已关闭，请重新翻译"))?;
+        let word = card
+            .lookup_word
+            .clone()
+            .ok_or_else(|| AppError::invalid("当前选文不是单个英文单词"))?;
+        (word, card.cancellation.clone())
+    };
+    let client = app.state::<crate::state::AppState>().client();
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Ok(None),
+        rows = selection.dictionary.lookup(&client, &word) => Ok(rows),
+    }
 }
 
 fn verify_window(window: &WebviewWindow) -> AppResult<()> {

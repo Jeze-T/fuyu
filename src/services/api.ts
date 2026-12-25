@@ -9,6 +9,7 @@ import type {
   AcceptedTurn,
   ChatSubmitRequest,
   SelectionAction,
+  SelectionPronunciation,
   AdoptedTurn,
   AppConfig,
   AppInfo,
@@ -316,6 +317,8 @@ export const api = {
   selectionReady: () => invoke<void>("selection_ready"),
   selectionPinTranslation: (requestId: string, pinned: boolean) =>
     invoke<void>("selection_pin_translation", { requestId, pinned }),
+  selectionLookupPronunciations: (requestId: string) =>
+    invoke<SelectionPronunciation[] | null>("selection_lookup_pronunciations", { requestId }),
   selectionAction: (captureId: string, action: SelectionAction) =>
     invoke<void>("selection_action", { captureId, action }),
 

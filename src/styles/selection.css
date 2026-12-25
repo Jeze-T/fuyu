@@ -2,6 +2,8 @@
   color-scheme: light dark;
   font: 13px system-ui, "Microsoft YaHei", sans-serif;
   color: light-dark(#232738, #f4f5f7);
+  --selection-tint: light-dark(#eee5fb, #413451);
+  --selection-accent: light-dark(#65449a, #dfcff7);
 }
 
 body {
@@ -18,8 +20,18 @@ button {
 }
 
 button:hover,
-button:focus-visible {
-  background: light-dark(#e6edfc, #414764);
+button:focus-visible,
+button:active,
+button[aria-pressed="true"] {
+  background: var(--selection-tint);
+}
+
+button[aria-pressed="true"] {
+  color: var(--selection-accent);
+}
+
+::selection {
+  background: var(--selection-tint);
 }
 
 nav,
@@ -53,13 +65,19 @@ nav {
   border-bottom: 1px solid light-dark(#d9deea, #494d5b);
 }
 
-.translation header button {
-  font-size: 18px;
+.translation-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
-.translation header button[aria-pressed="true"] {
-  color: light-dark(#315aaf, #c2d1ff);
-  background: light-dark(#e6edfc, #414764);
+.translation button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.translation-actions .translation-pin {
+  font-size: 18px;
 }
 
 .translation-content {
@@ -73,4 +91,30 @@ nav {
   font-size: 12px;
   opacity: 0.8;
   margin: 0;
+}
+
+.pronunciation {
+  display: grid;
+  gap: 3px;
+  padding-bottom: 7px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid light-dark(#e1e3ed, #41424d);
+}
+
+.pronunciation-word {
+  font-size: 16px;
+}
+
+.pronunciation-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pronunciation-row button {
+  flex: none;
+}
+
+.pronunciation-row small {
+  opacity: 0.8;
 }

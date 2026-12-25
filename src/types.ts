@@ -195,6 +195,18 @@ export interface AdoptedTurn {
 
 export type SelectionAction = "ask" | "explain" | "translate";
 
+export interface SelectionTranslationStart {
+  captureId: string;
+  requestId: string;
+  source: string;
+  lookupWord: string | null;
+}
+
+export interface SelectionPronunciation {
+  ipa: string;
+  locale: "en-GB" | "en-US" | null;
+}
+
 export interface CaptureStart {
   captureId: string;
   trigger: "manual" | "automatic";

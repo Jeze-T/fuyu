@@ -125,6 +125,7 @@ pub fn run() {
         window::selection::selection_ready,
         window::selection::selection_action,
         window::selection::selection_pin_translation,
+        window::selection::selection_lookup_pronunciations,
     ];
     tauri::Builder::default()
         // 第二次启动 → 唤起已有窗口，而不是起第二个进程。
