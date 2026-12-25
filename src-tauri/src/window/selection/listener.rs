@@ -13,9 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
     SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN,
+    LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDRAG, SM_CYDRAG,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 use super::{dismiss_popup, enqueue_capture, Origin, Trigger, LABEL};
@@ -103,7 +103,8 @@ fn enqueue(input: Input) {
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if info.flags & LLMHF_INJECTED == 0 {
+        // Remote and assistive input may mark ordinary user gestures as injected.
+        if info.flags & LLMHF_LOWER_IL_INJECTED == 0 {
             match wparam.0 as u32 {
                 WM_LBUTTONDOWN => enqueue(Input::Down(info.pt)),
                 WM_LBUTTONUP => enqueue(Input::Up(info.pt)),
