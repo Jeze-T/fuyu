@@ -1,7 +1,6 @@
 :root {
   color-scheme: light dark;
   font: 13px system-ui, "Microsoft YaHei", sans-serif;
-  background: light-dark(#fcfdff, #24262d);
   color: light-dark(#232738, #f4f5f7);
 }
 
@@ -23,6 +22,14 @@ button:focus-visible {
   background: light-dark(#e6edfc, #414764);
 }
 
+nav,
+.translation {
+  box-sizing: border-box;
+  overflow: hidden;
+  border-radius: 10px;
+  background: light-dark(#fcfdff, #24262d);
+}
+
 nav {
   height: 44px;
   display: grid;
@@ -30,7 +37,6 @@ nav {
   align-items: stretch;
   gap: 3px;
   padding: 4px;
-  box-sizing: border-box;
 }
 
 .translation {

@@ -16,7 +16,7 @@
 //     - 最后一条用户消息里含 @tool，且 tools 里有 mcp__ 开头的函数
 //       → 回一个 tool_call，让应用去执行那个 MCP 工具
 //     - 否则 → 流式（或非流式）回一段带标记的文字
-//   POST /v1/images/generations → 回一张 1x1 PNG 的 base64
+//   POST /v1/images/generations → 回一张 480x360 PNG 的 base64
 //   GET  /v1/models            → 回一个模型列表
 //
 // 每个请求都往 stdout 打一行日志，作为"应用确实发了这样的请求"的证据。
@@ -47,8 +47,27 @@ async function hold(name, response) {
   });
 }
 
-const PNG_1X1 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQS9j1HwAEMAJAGe1caQAAAABJRU5ErkJggg==";
+const SAMPLE_PNG =
+  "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" +
+  "TkSuQmCC";
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -145,10 +164,10 @@ const server = createServer(async (req, res) => {
 
   if (url.includes("/images/generations")) {
     if (controlled) await new Promise((resolve) => setTimeout(resolve, 1200));
-    console.log(`  → 回一张 1x1 PNG（画图请求的提示词：${JSON.stringify(body.prompt ?? "")}）`);
+    console.log(`  → 回一张 480x360 PNG（画图请求的提示词：${JSON.stringify(body.prompt ?? "")}）`);
     sendJson(res, 200, {
       created: Math.floor(Date.now() / 1000),
-      data: [{ b64_json: PNG_1X1, revised_prompt: body.prompt ?? "" }],
+      data: [{ b64_json: SAMPLE_PNG, revised_prompt: body.prompt ?? "" }],
     });
     return;
   }

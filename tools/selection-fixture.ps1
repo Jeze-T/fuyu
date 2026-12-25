@@ -2,6 +2,13 @@ param([int]$Repeat = 2)
 
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SelectionFixtureWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
 
 $form = New-Object Windows.Forms.Form
 $form.Text = "Fuyu selection acceptance fixture"
@@ -26,6 +33,7 @@ $timer.Add_Tick({
     }
     $form.Activate()
     [void]$editor.Focus()
+    if ([SelectionFixtureWindow]::GetForegroundWindow() -ne $form.Handle -or !$editor.Focused) { return }
     $editor.Select(0, $sample.Length)
     [Windows.Forms.SendKeys]::SendWait("^%+{F10}")
     $script:sent++

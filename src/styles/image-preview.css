@@ -1,0 +1,65 @@
+.image-thumbnail {
+  max-width: 100%;
+  padding: 0;
+  cursor: zoom-in;
+}
+
+.image-thumbnail .bubble-image {
+  max-width: min(180px, 100%);
+}
+
+.image-preview {
+  width: min(960px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+}
+
+.image-preview[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.image-preview::backdrop {
+  background: rgb(12 14 22 / 70%);
+}
+
+.image-preview-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.image-preview-actions a {
+  border-radius: 8px;
+  text-decoration: none;
+}
+
+.image-preview-actions a:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.image-preview-stage {
+  min-width: 0;
+  overflow: auto;
+  padding: 8px;
+  background: var(--code-bg);
+}
+
+.image-preview-stage img {
+  display: block;
+  margin: auto;
+}
+
+.image-preview-fit {
+  max-width: 100%;
+  max-height: calc(100dvh - 96px);
+}

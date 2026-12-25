@@ -10,7 +10,7 @@ use crate::storage::config::{AppConfig, ConfigStore};
 
 /// 悬浮模式下的窗口尺寸：一条输入栏 + 几行回答。
 pub const FLOATING_WIDTH: f64 = 480.0;
-pub const FLOATING_HEIGHT: f64 = 360.0;
+pub const FLOATING_HEIGHT: f64 = 440.0;
 
 /// 等前端播完退场动画的上限。
 ///

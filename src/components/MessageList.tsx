@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 
 import { visibleMessages } from "../lib/chat-state";
@@ -6,6 +6,7 @@ import { toolLabel } from "../lib/tools";
 import { useChat, type PendingApproval } from "../stores/chat";
 import type { ToolTrace, UiMessage } from "../types";
 import { CopyButton } from "./CopyButton";
+import { ImagePreview, type PreviewImage } from "./ImagePreview";
 import { Markdown } from "./Markdown";
 
 function toolIcon(status: ToolTrace["status"]): string {
@@ -38,12 +39,14 @@ const MessageBubble = memo(function MessageBubble({
   onRetry,
   onEdit,
   onDelete,
+  onPreview,
   highlighted = false,
 }: {
   message: UiMessage;
   onRetry: (messageId: string) => void;
   onEdit: (messageId: string, newContent: string) => void;
   onDelete: (messageId: string) => void;
+  onPreview: (image: PreviewImage) => void;
   highlighted?: boolean;
 }) {
   const [showReasoning, setShowReasoning] = useState(false);
@@ -105,16 +108,21 @@ const MessageBubble = memo(function MessageBubble({
 
         {message.images.length > 0 ? (
           <div className="bubble-images">
-            {message.images.map((url, index) => (
-              <img
-                // 图片没有稳定 id，用「下标 + 尾部内容」当 key 即可：
-                // 同一个气泡里的图片不会重排。
-                key={`${index}-${url.slice(-16)}`}
-                className="bubble-image"
-                src={url}
-                alt={`图片 ${index + 1}`}
-              />
-            ))}
+            {message.images.map((src, index) => {
+              const alt = `图片 ${index + 1}`;
+              return (
+                <button
+                  key={`${index}-${src.slice(-16)}`}
+                  type="button"
+                  className="image-thumbnail"
+                  title={`放大${alt}`}
+                  aria-label={`放大${alt}`}
+                  onClick={() => onPreview({ src, alt, filename: `fuyu-image-${message.createdAt}-${index + 1}` })}
+                >
+                  <img className="bubble-image" src={src} alt={alt} />
+                </button>
+              );
+            })}
           </div>
         ) : null}
 
@@ -269,6 +277,11 @@ export function MessageList() {
   const setHighlight = useChat((s) => s.setHighlight);
 
   const [showSummary, setShowSummary] = useState(false);
+  const [preview, setPreview] = useState<{ conversationId: typeof activeId; image: PreviewImage } | null>(null);
+  const openPreview = useCallback((image: PreviewImage) => {
+    setPreview({ conversationId: activeId, image });
+  }, [activeId]);
+  useEffect(() => setPreview(null), [activeId]);
 
   const messages = useMemo(
     () => visibleMessages({ messages: stored, live, activeId }),
@@ -383,6 +396,7 @@ export function MessageList() {
               onRetry={retry}
               onEdit={editAndResend}
               onDelete={deleteMessage}
+              onPreview={openPreview}
               highlighted={message.id === highlightId}
             />
           )}
@@ -397,6 +411,9 @@ export function MessageList() {
             <ApprovalCard key={`${approval.requestId}:${approval.callId}`} approval={approval} />
           ))}
         </div>
+      ) : null}
+      {preview && preview.conversationId === activeId ? (
+        <ImagePreview image={preview.image} dismiss={() => setPreview(null)} />
       ) : null}
     </div>
   );

@@ -395,10 +395,15 @@ async function captureNativeReferences() {
   try {
     await waitFor(`document.querySelectorAll(".selection-reference").length === 2`,
       "系统取词热键从真实窗口读取两次相同选区", 12000);
+    const values = await evalJs(`return [...document.querySelectorAll(".selection-reference blockquote")].map((item) => item.textContent);`);
+    if (values.length !== 2 || values.some((value) => value !== "Selection fixture 中文")) {
+      throw new Error("引用并非隔离取词夹具的选区");
+    }
   } catch (error) {
     const diagnostic = await ipc("diagnostics");
     console.log("  取词诊断：" + JSON.stringify(diagnostic.logs.filter((entry) => entry.source === "selection")));
     console.log("  已接收引用：" + await evalJs(`return document.querySelectorAll(".selection-reference").length;`));
+    await evalJs(`document.querySelectorAll(".selection-reference button").forEach((button) => button.click()); return true;`);
     if (fixtureError) console.log(fixtureError.trim());
     throw error;
   } finally {
@@ -410,7 +415,7 @@ const scenarios = {
   async personalStartup() {
     assert(await evalJs(`return !!document.querySelector(".app.floating") && !document.querySelector(".sidebar")`),
       "旧配置 expanded=true 时启动仍为悬浮且历史收起");
-    assert(await evalJs(`return Math.abs(innerHeight - 360) <= 1`), "启动主窗高 360 逻辑像素");
+    assert(await evalJs(`return Math.abs(innerHeight - 440) <= 1`), "启动主窗高 440 逻辑像素");
     const config = await ipc("get_config");
     assert(config.alwaysOnTop === false && config.maxConcurrentGenerations === 5,
       "旧配置缺省置顶关闭且默认并发额度为 5");
@@ -922,7 +927,7 @@ const scenarios = {
   /**
    * 画图。
    *
-   * 同样是本地 mock（`/v1/images/generations` 回一张 1x1 PNG 的 base64）：
+   * 同样是本地 mock（`/v1/images/generations` 回一张 480x360 PNG 的 base64）：
    * 验的是应用这一侧 —— 请求怎么发、base64 怎么变成 data URL、图片怎么落库并渲染。
    *
    * 这一条还有个"顺带"的意义：图片服务商与模型（`imageProviderId` / `imageModel`）
@@ -943,13 +948,54 @@ const scenarios = {
     await waitFor(`document.querySelector(".send-button.stop") &&
       Array.from(document.querySelectorAll(".from-user")).some((el) => el.innerText.includes(${JSON.stringify(prompt)}))`,
       "画图受理后显示用户消息和停止按钮", 10000);
-    await waitFor(`Array.from(document.querySelectorAll(".from-ai img.bubble-image"))
-      .some((image) => image.complete && image.naturalWidth > 0)`, "本轮助手图片已解码", 30000);
+    const thumbnail = `document.querySelector(".from-ai .image-thumbnail")`;
+    await waitFor(`(${thumbnail})?.querySelector("img").naturalWidth === 480`, "本轮助手图片已解码", 30000);
     const stored = lastAssistantImages();
     assert(stored.includes("data:image"), "落库的助手消息带有图片");
     const after = dbCounts();
     console.log(`  数据库：消息 ${before.messages} → ${after.messages}`);
     assert(after.messages >= before.messages + 2, "画图这一轮一问一答都落库了（含图片）");
+
+    await evalJs(`document.querySelector('[title="收起为悬浮窗"]').click(); return true;`);
+    await waitFor(`document.querySelector(".app.floating") && Math.abs(innerHeight - 440) <= 1`, "在悬浮窗口中预览图片");
+    await evalJs(`
+      document.querySelector('.icon-button[title="隐藏历史"]')?.click();
+      (${thumbnail}).scrollIntoView({ block: "center" });
+      return true;
+    `);
+    await waitFor(`!document.querySelector(".sidebar")`, "收起覆盖聊天区的历史侧栏");
+    await clickReal(thumbnail);
+    await waitFor(`document.querySelector(".image-preview[open] .image-preview-stage img")?.naturalWidth === 480`, "点击助手图片显示预览");
+    assert(await evalJs(`const img = document.querySelector(".image-preview-stage img");
+      return img.clientWidth > (${thumbnail}).clientWidth && img.clientWidth < img.naturalWidth;`), "适应悬浮窗的预览比缩略图大、比原图小");
+    await clickReal(`window.__dsh.byText(".image-preview-actions button", "原始大小")`);
+    assert(await evalJs(`const img = document.querySelector(".image-preview-stage img");
+      return img.clientWidth === img.naturalWidth && img.clientHeight === img.naturalHeight;`), "原始大小显示完整像素宽高");
+    await clickReal(`window.__dsh.byText(".image-preview-actions button", "适应窗口")`);
+    assert(await evalJs(`const img = document.querySelector(".image-preview-stage img");
+      return img.clientWidth < img.naturalWidth;`), "适应窗口可恢复缩放");
+
+    const downloads = join(tmpdir(), `fuyu-image-download-${crypto.randomUUID()}`);
+    try {
+      await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+      const filename = await evalJs(`return document.querySelector(".image-preview-actions a[download]").download;`);
+      assert(filename.endsWith(".png"), "保存文件使用原图格式");
+      const imagePath = join(downloads, filename);
+      const original = Buffer.from(JSON.parse(stored)[0].split(",")[1], "base64");
+      await clickReal(`document.querySelector(".image-preview-actions a[download]")`);
+      await eventually(() => existsSync(imagePath) && readFileSync(imagePath).equals(original), "保存文件与 SQLite 中的原图逐字节一致");
+      console.log("  ✓ 保存文件与 SQLite 中的原图逐字节一致");
+    } finally {
+      await send("Page.setDownloadBehavior", { behavior: "default" });
+      rmSync(downloads, { recursive: true, force: true });
+    }
+
+    await evalJs(`document.querySelector(".image-preview-actions button").focus(); return true;`);
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(`!document.querySelector(".image-preview[open]")`, "Esc 关闭图片预览");
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    assert(await ipc("plugin:window|is_visible", { label: "main" }), "关闭预览后主窗仍可见");
 
     await cleanupNewConversations(before.conversations);
   },
