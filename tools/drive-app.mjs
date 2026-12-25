@@ -424,6 +424,33 @@ const scenarios = {
     await ipc("update_settings", { patch: { alwaysOnTop: false } });
   },
 
+  async personalPickerAppearance() {
+    await waitFor(`document.querySelectorAll(".composer-toolbar select").length === 4`, "四个会话选择框已渲染");
+    const themes = await evalJs(`
+      const root = document.documentElement;
+      const original = root.dataset.theme;
+      try {
+        return ["light", "dark"].map((theme) => {
+          root.dataset.theme = theme;
+          const appearances = [...document.querySelectorAll(".composer-toolbar select")].map((picker) => {
+            const style = getComputedStyle(picker);
+            return { background: style.backgroundColor, padding: style.padding, fontSize: style.fontSize };
+          });
+          return { theme, appearances };
+        });
+      } finally {
+        if (original === undefined) delete root.dataset.theme;
+        else root.dataset.theme = original;
+      }
+    `);
+    for (const { theme, appearances } of themes) {
+      assert(appearances.length === 4 && appearances.every((style) =>
+        style.background === "rgba(0, 0, 0, 0)" &&
+        style.padding === appearances[0].padding && style.fontSize === appearances[0].fontSize),
+      `${theme} 主题下服务商、模型、角色和技能选择框均透明，内边距和字号一致`);
+    }
+  },
+
   async personalNativeSelection() {
     const before = (await mockState()).observed.length;
     await captureNativeReferences();
@@ -1356,6 +1383,7 @@ const scenarios = {
    */
   async importRoundTrip() {
     const before = dbCounts();
+    const title = `端到端验证会话 ${crypto.randomUUID()}`;
     const backup = {
       app: "fuyu",
       version: 1,
@@ -1363,7 +1391,7 @@ const scenarios = {
       conversations: [
         {
           id: `e2e-conv-${Date.now()}`,
-          title: "端到端验证会话",
+          title,
           providerId: "deepseek",
           modelKey: "deepseek-chat",
           pinned: false,
@@ -1416,43 +1444,23 @@ const scenarios = {
     await closeSettings();
     await expandWindow();
 
-    // 侧边栏里应当能看到它
-    await waitFor(
-      `document.querySelector(".sidebar")?.innerText.includes("端到端验证会话")`,
-      "会话出现在侧边栏",
-      8000,
-    );
-    const rowText = await evalJs(`
-      const row = window.__dsh.byText(".sidebar", "端到端验证会话");
-      return row ? row.innerText.replace(/\\n+/g, " ").slice(0, 80) : "";
-    `);
-    assert(rowText.includes("端到端验证会话"), `侧边栏列出了它：${rowText}`);
-
-    // 点它那一行的删除按钮（这是上一轮没验到的那一步）
+    const row = `[...document.querySelectorAll(".sidebar .conv-main")].find((button) => button.title === ${JSON.stringify(title)})`;
+    await waitFor(row, "导入的会话出现在侧边栏");
     const clicked = await evalJs(`
       window.confirm = () => true;
-      const row = window.__dsh.byText(".sidebar", "端到端验证会话");
-      if (!row) return "找不到那一行";
-      const button = row.querySelector('button[title="删除"]')
-        ?? (row.parentElement ? row.parentElement.querySelector('button[title="删除"]') : null);
-      if (!button) return "那一行上没有删除按钮";
+      const button = (${row})?.closest(".conv-item")?.querySelector('button[title="删除"]');
+      if (!button) return false;
       button.click();
-      return "clicked";
+      return true;
     `);
-    console.log(`  删除按钮：${clicked}`);
-    assert(clicked === "clicked", "会话行上确实有「删除」按钮，并且点得动");
+    assert(clicked, "点击刚导入会话所在行的删除按钮");
 
-    await new Promise((r) => setTimeout(r, 1500));
+    await waitFor(`!(${row})`, "删除后侧边栏移除目标会话");
     const after = dbCounts();
     assert(
       after.conversations === before.conversations && after.messages === before.messages,
       `删除生效，会话与消息都回到原状（${after.conversations} / ${after.messages}）`,
     );
-    const gone = await evalJs(`
-      return !(document.querySelector(".sidebar")?.innerText ?? "").includes("端到端验证会话");
-    `);
-    assert(gone, "侧边栏里也不再显示它");
-
     rmSync(file, { force: true });
   },
   /**

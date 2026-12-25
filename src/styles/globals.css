@@ -1134,12 +1134,21 @@ textarea {
   min-width: 0;
 }
 
-.model-picker select {
-  max-width: 150px;
+.model-picker select,
+.role-picker,
+.skill-picker {
   padding: 2px 6px;
   font-size: 11.5px;
   border-radius: 7px;
   background: transparent;
+}
+
+.model-picker select {
+  max-width: 150px;
+}
+
+.skill-picker {
+  max-width: 130px;
 }
 
 .picker-empty {
@@ -1151,10 +1160,6 @@ textarea {
    两个模型下拉 + 工具开关 + 重新生成，再多一个宽下拉会挤成一团。 */
 .role-picker {
   max-width: 110px;
-  padding: 2px 6px;
-  font-size: 11.5px;
-  border-radius: 7px;
-  background: transparent;
 }
 
 .role-picker:disabled {
@@ -1234,12 +1239,6 @@ textarea {
 }
 
 /* ---- 知识库 ---- */
-
-.skill-picker {
-  max-width: 130px;
-  font-size: 11.5px;
-  border-radius: 7px;
-}
 
 .update-notes {
   max-height: 200px;

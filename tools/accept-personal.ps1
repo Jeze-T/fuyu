@@ -1,6 +1,6 @@
 param(
     [string]$Exe = "",
-    [string]$Scenarios = "personalStartup,personalNativeSelection,personalDrafts,personalQueue,personalHistory,chatStream,compareRun,imageGen,mcpToolCall,sidebar",
+    [string]$Scenarios = "personalStartup,personalPickerAppearance,personalNativeSelection,personalDrafts,personalQueue,personalHistory,chatStream,compareRun,imageGen,mcpToolCall,sidebar,backup,importRoundTrip",
     [int]$MockPort = 18791,
     [int]$InspectorPort = 19372
 )
