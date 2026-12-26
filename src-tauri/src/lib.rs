@@ -60,6 +60,7 @@ pub fn run() {
         commands::update::check_update,
         commands::update::open_update_page,
         // ---- 文生图
+        commands::image::save_preview_image,
         // ---- 一问多答
         commands::compare::adopt_answer,
         // ---- 长期记忆

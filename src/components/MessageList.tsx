@@ -117,7 +117,7 @@ const MessageBubble = memo(function MessageBubble({
                   className="image-thumbnail"
                   title={`放大${alt}`}
                   aria-label={`放大${alt}`}
-                  onClick={() => onPreview({ src, alt, filename: `fuyu-image-${message.createdAt}-${index + 1}` })}
+                  onClick={() => onPreview({ src, alt })}
                 >
                   <img className="bubble-image" src={src} alt={alt} />
                 </button>

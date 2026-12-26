@@ -304,6 +304,7 @@ export const api = {
   clearAllHistory: () => invoke<void>("clear_all_history"),
   saveUserMessage: (conversationId: string, content: string, images: string[] = []) =>
     invoke<string>("save_user_message", { conversationId, content, images }),
+  savePreviewImage: (bytes: Uint8Array) => invoke<string>("save_preview_image", bytes),
   updateMessage: (id: string, content: string) =>
     invoke<void>("update_message", { id, content }),
   deleteMessage: (id: string) => invoke<void>("delete_message", { id }),

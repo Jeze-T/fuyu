@@ -37,14 +37,10 @@
   border-bottom: 1px solid var(--border);
 }
 
-.image-preview-actions a {
-  border-radius: 8px;
-  text-decoration: none;
-}
-
-.image-preview-actions a:hover {
-  background: var(--hover);
-  color: var(--fg);
+.image-preview-save {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .image-preview-stage {

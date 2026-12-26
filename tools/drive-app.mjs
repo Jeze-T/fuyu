@@ -15,7 +15,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 // 直接读 SQLite 来数消息条数：确认驱动跑完没留下测试数据（Node 24 自带）
 import { DatabaseSync } from "node:sqlite";
 
@@ -377,13 +377,13 @@ function purgeEmptyConversations(keep) {
 
 
 /** 最后一条助手消息里带的图片（原样存的是 JSON 数组）。 */
-function lastAssistantImages() {
+function lastAssistantImageRecord() {
   const db = new DatabaseSync(dbPath());
   const row = db
-    .prepare("SELECT images_json FROM messages WHERE role = 'assistant' ORDER BY created_at DESC LIMIT 1")
+    .prepare("SELECT id, images_json FROM messages WHERE role = 'assistant' ORDER BY created_at DESC LIMIT 1")
     .get();
   db.close();
-  return row ? String(row.images_json ?? "") : "";
+  return { id: row?.id, images: String(row?.images_json ?? "") };
 }
 
 async function captureNativeReferences() {
@@ -950,7 +950,7 @@ const scenarios = {
       "画图受理后显示用户消息和停止按钮", 10000);
     const thumbnail = `document.querySelector(".from-ai .image-thumbnail")`;
     await waitFor(`(${thumbnail})?.querySelector("img").naturalWidth === 480`, "本轮助手图片已解码", 30000);
-    const stored = lastAssistantImages();
+    const { id: imageMessageId, images: stored } = lastAssistantImageRecord();
     assert(stored.includes("data:image"), "落库的助手消息带有图片");
     const after = dbCounts();
     console.log(`  数据库：消息 ${before.messages} → ${after.messages}`);
@@ -975,19 +975,40 @@ const scenarios = {
     assert(await evalJs(`const img = document.querySelector(".image-preview-stage img");
       return img.clientWidth < img.naturalWidth;`), "适应窗口可恢复缩放");
 
-    const downloads = join(tmpdir(), `fuyu-image-download-${crypto.randomUUID()}`);
+    const saveButton = `window.__dsh.byText(".image-preview-actions button", "保存图片")`;
+    const success = `document.querySelector(".image-preview-save")?.textContent.includes("图片已保存")`;
+    const savedPath = () => evalJs(`return document.querySelector(".image-preview-save .path")?.textContent;`);
+    const paths = [];
     try {
-      await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
-      const filename = await evalJs(`return document.querySelector(".image-preview-actions a[download]").download;`);
-      assert(filename.endsWith(".png"), "保存文件使用原图格式");
-      const imagePath = join(downloads, filename);
       const original = Buffer.from(JSON.parse(stored)[0].split(",")[1], "base64");
-      await clickReal(`document.querySelector(".image-preview-actions a[download]")`);
-      await eventually(() => existsSync(imagePath) && readFileSync(imagePath).equals(original), "保存文件与 SQLite 中的原图逐字节一致");
-      console.log("  ✓ 保存文件与 SQLite 中的原图逐字节一致");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await clickReal(saveButton);
+        await eventually(async () => await evalJs(`return Boolean(${success});`) && (await savedPath()) !== paths.at(-1),
+          "图片预览显示保存完成和本次路径");
+        const path = await savedPath();
+        if (!isAbsolute(path ?? "") || !/^fuyu-image-[\da-f]+\.png$/i.test(basename(path))) {
+          throw new Error("图片预览没有返回原图格式的绝对路径");
+        }
+        paths.push(path);
+        assert(existsSync(path) && readFileSync(path).equals(original), "显示的保存路径存在，文件与 SQLite 原图逐字节一致");
+        if (args.acceptance && attempt === 0) {
+          await ipc("delete_message", { id: imageMessageId });
+        }
+      }
+      assert(readFileSync(paths[0]).equals(original), "重复保存另建文件，第一份原图仍可读");
+      assert(await evalJs(`return !!document.querySelector('.image-preview-save [title="复制图片路径"]');`), "成功提示提供复制路径");
     } finally {
-      await send("Page.setDownloadBehavior", { behavior: "default" });
-      rmSync(downloads, { recursive: true, force: true });
+      for (const path of paths) rmSync(path, { force: true });
+    }
+
+    await evalJs(`window.__dsh.originalAtob = window.atob; window.atob = () => "invalid bitmap"; return true;`);
+    try {
+      await clickReal(saveButton);
+      await waitFor(`document.querySelector(".image-preview-save")?.textContent.includes("无法识别原图格式") &&
+        !document.querySelector(".image-preview-save .path")`, "Rust 拒绝无效图片，预览清掉上次成功路径并显示失败");
+      assert(await evalJs(`return !(${saveButton}).disabled;`), "保存失败后按钮恢复可用");
+    } finally {
+      await evalJs(`window.atob = window.__dsh.originalAtob; delete window.__dsh.originalAtob; return true;`);
     }
 
     await evalJs(`document.querySelector(".image-preview-actions button").focus(); return true;`);

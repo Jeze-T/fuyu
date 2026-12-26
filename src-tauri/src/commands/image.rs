@@ -4,6 +4,14 @@
 //! `chat/completions` 换成 `images/generations` —— 不需要引入「图片服务商」
 //! 这个新概念。
 
+use std::borrow::Cow;
+use std::fs::OpenOptions;
+use std::io::Write;
+
+use serde::Deserialize;
+use tauri::ipc::{InvokeBody, Request};
+use tauri::{AppHandle, Manager};
+
 use super::chat::{finalize_start_failure, terminal_event, EventEmitter};
 use crate::api::image;
 use crate::api::openai;
@@ -20,6 +28,63 @@ use crate::storage::secrets;
 /// OpenAI 的图片接口就是 4000 字符；与其让服务商回一个 400，不如在本地先拦下来
 /// 并说清楚 —— 用户面对「请求被拒绝」根本不知道是自己写太长。
 const MAX_PROMPT_CHARS: usize = 4000;
+
+// Allow images from older imports, which are bounded by the base64-encoded backup size.
+const MAX_SAVED_IMAGE_BYTES: usize = crate::storage::backup::MAX_BACKUP_BYTES / 4 * 3;
+
+/// Save the previewed bitmap to the system Downloads folder and return its actual path.
+#[tauri::command]
+pub async fn save_preview_image(app: AppHandle, request: Request<'_>) -> AppResult<String> {
+    let bytes = match request.body() {
+        InvokeBody::Raw(bytes) => Cow::Borrowed(bytes.as_slice()),
+        // The WebView postMessage fallback serializes a typed array as JSON numbers.
+        InvokeBody::Json(value) => {
+            let items = value
+                .as_array()
+                .ok_or_else(|| AppError::invalid("缺少原图数据"))?;
+            check_image_save_size(items.len())?;
+            Cow::Owned(
+                Vec::<u8>::deserialize(value).map_err(|_| AppError::invalid("无效的图片数据"))?,
+            )
+        }
+    };
+    check_image_save_size(bytes.len())?;
+    let extension = match image::sniff_image_mime(&bytes) {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => return Err(AppError::invalid("无法识别原图格式")),
+    };
+
+    let downloads = app
+        .path()
+        .download_dir()
+        .map_err(|_| AppError::internal("找不到系统下载目录"))?;
+    std::fs::create_dir_all(&downloads)?;
+    let path = downloads.join(format!(
+        "{}.{extension}",
+        crate::storage::new_id("fuyu-image-")
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let result = file.write_all(&bytes);
+    drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn check_image_save_size(size: usize) -> AppResult<()> {
+    if size > MAX_SAVED_IMAGE_BYTES {
+        return Err(AppError::invalid("图片太大，无法保存"));
+    }
+    Ok(())
+}
 
 struct GeneratedImage {
     data_url: String,
