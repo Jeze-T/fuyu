@@ -272,6 +272,7 @@ export function MessageList() {
   const hasOlder = useChat((s) => s.hasOlderMessages);
   const loadingOlder = useChat((s) => s.loadingOlder);
   const historyAnchor = useChat((s) => s.historyAnchor);
+  const historyTail = useChat((s) => s.historyTail);
   const loadOlder = useChat((s) => s.loadOlderMessages);
   const selectConversation = useChat((s) => s.selectConversation);
   const setHighlight = useChat((s) => s.setHighlight);
@@ -284,9 +285,16 @@ export function MessageList() {
   useEffect(() => setPreview(null), [activeId]);
 
   const messages = useMemo(
-    () => visibleMessages({ messages: stored, live, activeId }),
-    [stored, live, activeId],
+    () => visibleMessages({
+      messages: historyTail.length
+        ? [...stored, ...historyTail.filter((row) => !stored.some((message) => message.id === row.id))]
+        : stored,
+      live,
+      activeId,
+    }),
+    [stored, historyTail, live, activeId],
   );
+  const firstTailId = historyTail.find((row) => !stored.some((message) => message.id === row.id))?.id;
 
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const hasMessages = messages.length > 0;
@@ -391,6 +399,14 @@ export function MessageList() {
           // 重新起一段滚动动画，流式输出时看起来是「粘在中间」。
           followOutput={(isAtBottom) => (isAtBottom ? "auto" : false)}
           itemContent={(_, message) => (
+            <>
+            {message.id === firstTailId && (
+              <div className="history-page-actions">
+                <button className="ghost-button" onClick={() => void selectConversation(activeId)}>
+                  查看完整的最新消息
+                </button>
+              </div>
+            )}
             <MessageBubble
               message={message}
               onRetry={retry}
@@ -399,6 +415,7 @@ export function MessageList() {
               onPreview={openPreview}
               highlighted={message.id === highlightId}
             />
+            </>
           )}
           style={{ height: "100%" }}
           increaseViewportBy={{ top: 600, bottom: 600 }}

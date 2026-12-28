@@ -16,6 +16,11 @@ enum Selection {
 }
 
 #[cfg(any(windows, test))]
+fn is_chromium_window(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin_")
+}
+
+#[cfg(any(windows, test))]
 fn resolve_selection(
     selection: Selection,
     window_class: &str,
@@ -23,10 +28,18 @@ fn resolve_selection(
 ) -> Result<String, String> {
     match selection {
         Selection::Password => Err("无法在密码框中取词".into()),
-        Selection::Read(text) if text.trim().is_empty() => match window_class {
-            "native-edit-context" | "xterm-helper-textarea" | "Chrome_WidgetWin_1" => copy(),
-            _ => Err("请先选中文字再取词".into()),
-        },
+        Selection::Read(text) if text.trim().is_empty() => {
+            if is_chromium_window(window_class)
+                || matches!(
+                    window_class,
+                    "native-edit-context" | "xterm-helper-textarea"
+                )
+            {
+                copy()
+            } else {
+                Err("请先选中文字再取词".into())
+            }
+        }
         Selection::Read(text) => Ok(text.trim().to_string()),
         // 在命令行里 Ctrl+C 可能中断正在执行的任务，仍允许直接读取选区。
         Selection::Terminal => Err("终端未提供选区，为避免中断命令，请手动复制文字".into()),
@@ -139,7 +152,7 @@ fn copy_key(window: &str, control: &str, vscode: bool) -> Option<CopyKey> {
     if control == "xterm-helper-textarea" {
         return vscode.then_some(CopyKey::CtrlShiftF11);
     }
-    if window.starts_with("Chrome_WidgetWin_") || control == "native-edit-context" {
+    if is_chromium_window(window) || control == "native-edit-context" {
         return Some(CopyKey::CtrlInsert);
     }
     Some(CopyKey::CtrlC)
@@ -203,7 +216,7 @@ pub(super) fn capture_selection(
     let mut control = String::new();
     let mut selection = read_selection(&mut control);
     // Chromium 首次打开辅助功能树时，焦点可能暂时是空白的 View。
-    if class.starts_with("Chrome_WidgetWin_")
+    if is_chromium_window(&class)
         && (control == "View" || control.is_empty())
         && matches!(selection, Selection::Unsupported)
     {
@@ -264,7 +277,9 @@ fn copy_selection(
     logs: &crate::diagnostics::LogBuffer,
 ) -> Result<String, String> {
     use windows::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOTOWNER,
+    };
 
     if !wait_for_modifier_release(MODIFIER_RELEASE_TIMEOUT) {
         return Err("请松开快捷键后重试".into());
@@ -277,49 +292,75 @@ fn copy_selection(
     let mut target_pid = 0;
     unsafe { GetWindowThreadProcessId(target, Some(&mut target_pid)) };
     let fresh_owner = || unsafe {
-        let Ok(owner) = GetClipboardOwner() else {
-            return false;
-        };
+        let owner = GetClipboardOwner().ok()?;
         let mut clipboard_pid = 0;
         GetWindowThreadProcessId(owner, Some(&mut clipboard_pid));
-        target_pid != 0 && target_pid == clipboard_pid
+        (target_pid != 0 && target_pid == clipboard_pid).then_some(owner)
     };
     let still_focused =
         || unsafe { GetForegroundWindow() == target } && focused_control(target) == focus;
     if !still_focused() {
         return Err("前台窗口已切换，请重新选择文字".into());
     }
+    if unsafe { GetClipboardSequenceNumber() } != before {
+        return Err("剪贴板内容已变化，请重新选择文字".into());
+    }
     send_copy(key)?;
 
     let deadline = std::time::Instant::now() + POLL_TIMEOUT;
+    let mut lost_focus = false;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(POLL_INTERVAL);
-        if !still_focused() {
-            return Err("前台窗口已切换，请重新选择文字".into());
-        }
+        lost_focus |= !still_focused();
         let after = unsafe { GetClipboardSequenceNumber() };
-        if before == after || !fresh_owner() {
+        if before == after {
             continue;
+        }
+        let Some(writer) = fresh_owner() else {
+            // A different process now owns a later clipboard write.
+            return Err("剪贴板内容已变化，请重新选择文字".into());
+        };
+        let attributable = || {
+            if !lost_focus && still_focused() {
+                return true;
+            }
+            // Once a second window in the same process has focus, its copy cannot
+            // be distinguished from ours by the clipboard process ID.
+            let mut foreground_pid = 0;
+            unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_pid)) };
+            foreground_pid != 0
+                && foreground_pid != target_pid
+                && unsafe { GetAncestor(writer, GA_ROOTOWNER) == GetAncestor(target, GA_ROOTOWNER) }
+        };
+        if !attributable() {
+            return Err("前台窗口已切换，请重新选择文字".into());
         }
         let Ok(text) = clipboard.get_text() else {
             continue;
         };
-        if !is_fresh_copy(before, after, &text)
-            || !fresh_owner()
-            || unsafe { GetClipboardSequenceNumber() } != after
-        {
+        if fresh_owner() != Some(writer) || unsafe { GetClipboardSequenceNumber() } != after {
+            return Err("剪贴板内容已变化，请重新选择文字".into());
+        }
+        if !is_fresh_copy(before, after, &text) {
             continue;
         }
         if let Some(previous) = previous {
-            restore_locked(owner, after, &previous);
+            restore_locked(owner, writer.0 as isize, after, &previous, attributable);
         }
         logs.record(
             "selection",
             format!("copy {key:?} · sequence {before} → {after}"),
         );
-        return Ok(text.trim().to_string());
+        return if lost_focus || !still_focused() {
+            Err("前台窗口已切换，请重新选择文字".into())
+        } else {
+            Ok(text.trim().to_string())
+        };
     }
 
+    if lost_focus {
+        return Err("前台窗口已切换，请重新选择文字".into());
+    }
     logs.record(
         "selection",
         format!("copy {key:?} · timeout at sequence {before}"),
@@ -334,10 +375,17 @@ fn is_fresh_copy(before: u32, after: u32, current: &str) -> bool {
 
 /// Hold the Windows clipboard lock across the sequence check and replacement.
 #[cfg(windows)]
-fn restore_locked(owner: isize, expected: u32, text: &str) {
+fn restore_locked(
+    owner: isize,
+    writer: isize,
+    expected: u32,
+    text: &str,
+    attributable: impl FnOnce() -> bool,
+) {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
@@ -358,7 +406,11 @@ fn restore_locked(owner: isize, expected: u32, text: &str) {
         let _ = GlobalUnlock(handle);
         let mut transferred = false;
         if OpenClipboard(Some(HWND(owner as *mut _))).is_ok() {
-            if GetClipboardSequenceNumber() == expected && EmptyClipboard().is_ok() {
+            if GetClipboardSequenceNumber() == expected
+                && GetClipboardOwner().is_ok_and(|current| current.0 as isize == writer)
+                && attributable()
+                && EmptyClipboard().is_ok()
+            {
                 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
                 transferred = SetClipboardData(UNICODE_TEXT, Some(HANDLE(handle.0))).is_ok();
             }

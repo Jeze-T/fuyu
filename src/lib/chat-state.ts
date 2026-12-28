@@ -17,6 +17,7 @@ export interface StreamRoute {
   messageId: string;
   /** 这条请求属于哪个会话。 */
   conversationId: string;
+  userMessageId?: string;
 }
 
 /**
@@ -35,7 +36,6 @@ export interface ChatStreamState {
   messages: UiMessage[];
   live: Record<string, UiMessage>;
   routes: Record<string, StreamRoute>;
-  streamingId: string | null;
   activeId: string | null;
 }
 
@@ -275,7 +275,6 @@ function settle(
   return {
     live: { ...state.live, [conversationId]: message },
     routes,
-    streamingId: state.streamingId === message.id ? null : state.streamingId,
   };
 }
 
@@ -288,14 +287,9 @@ export function dropConversation(
   delete live[conversationId];
 
   const routes: Record<string, StreamRoute> = {};
-  let streamingId = state.streamingId;
   for (const [requestId, route] of Object.entries(state.routes)) {
-    if (route.conversationId === conversationId) {
-      if (streamingId === route.messageId) streamingId = null;
-      continue;
-    }
-    routes[requestId] = route;
+    if (route.conversationId !== conversationId) routes[requestId] = route;
   }
 
-  return { live, routes, streamingId };
+  return { live, routes };
 }

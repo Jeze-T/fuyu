@@ -225,6 +225,7 @@ export interface ChatSubmitRequest {
   newConversationId: string | null;
   mode: TurnMode;
   targetMessageId?: string;
+  latestOnly?: boolean;
   content?: string;
   images?: string[];
   providerId: string;

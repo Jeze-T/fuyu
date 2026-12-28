@@ -29,6 +29,7 @@ pub const RETRY_MAX_ATTEMPTS: usize = 3;
 pub const USAGE_GRACE_MS: u64 = 1500;
 /// 退避封顶。服务端给的 `Retry-After` 也受这个上限约束。
 const MAX_BACKOFF_MS: u64 = 10_000;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 一次流式消费的结果。终态事件（Finish / Cancelled / Error）由调用方发 ——
 /// 那样可以保证「先落库、再通知前端结束」，前端拿到 Finish 时历史已经写好了。
@@ -99,9 +100,12 @@ pub async fn send_with_retry(
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok());
 
-                let text = read_body_capped(resp, MAX_ERROR_BODY)
-                    .await
-                    .unwrap_or_default();
+                let text = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(AppError::new(code::CANCELLED, "已取消")),
+                    body = tokio::time::timeout(ERROR_BODY_TIMEOUT, read_body_capped(resp, MAX_ERROR_BODY)) =>
+                        body.ok().and_then(Result::ok).unwrap_or_default(),
+                };
                 let err = openai::map_http_error(status, &text);
 
                 if !err.retryable || attempt == RETRY_MAX_ATTEMPTS {
@@ -798,6 +802,48 @@ mod tests {
         assert_eq!(err.code, code::UNAUTHORIZED);
         assert!(!err.retryable);
         assert_eq!(hits.load(Ordering::SeqCst), 1, "401 不该重试");
+    }
+
+    #[tokio::test]
+    async fn stop_after_error_headers_drops_the_pending_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            drain_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            ready.send(()).unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        });
+        let token = CancellationToken::new();
+        let request_token = token.clone();
+        let request = tokio::spawn(async move {
+            send_with_retry(
+                &client(),
+                &format!("http://{addr}"),
+                "",
+                &body(),
+                &request_token,
+            )
+            .await
+        });
+        received.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, code::CANCELLED);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

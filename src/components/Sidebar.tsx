@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 
 import { api } from "../services/api";
 import { useChat } from "../stores/chat";
+import { useDrafts } from "../stores/drafts";
 import type { MessageHit } from "../types";
 import { groupConversations } from "../lib/conversation-groups";
 import { useUi } from "../stores/ui";
@@ -22,6 +23,8 @@ export function Sidebar() {
   const togglePinned = useChat((s) => s.togglePinned);
   const rename = useChat((s) => s.renameConversation);
   const newConversation = useChat((s) => s.newConversation);
+  const parkedDrafts = useChat((s) => s.parkedDrafts);
+  const drafts = useDrafts((s) => s.conversations);
   const hasMore = useChat((s) => s.hasMoreConversations);
   const loading = useChat((s) => s.loadingConversations);
   const hideSidebar = useUi((s) => s.hideSidebar);
@@ -120,6 +123,14 @@ export function Sidebar() {
             + 新对话
           </button>
           <div className="sidebar-list">
+            {Object.keys(parkedDrafts).map((id) => (
+              <button key={id} className="hit-item" onClick={() => {
+                useChat.getState().restoreDraft(id);
+                if (!expanded) hideSidebar();
+              }}>
+                恢复草稿 · {drafts[id]?.text.trim().slice(0, 28) || "未发送的对话"}
+              </button>
+            ))}
             {conversations.length === 0 ? (
               <div className="sidebar-hint">还没有历史会话</div>
             ) : null}

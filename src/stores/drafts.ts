@@ -32,7 +32,7 @@ interface Drafts {
   references: SelectionReference[];
   submissions: Record<string, DraftSubmission>;
   retainSubmission: (id: string, submission: DraftSubmission) => void;
-  releaseSubmission: (id: string) => void;
+  finishSubmission: (id: string, accepted: boolean) => void;
   update: <K extends keyof Draft>(id: string, field: K, value: Draft[K] | ((previous: Draft[K]) => Draft[K])) => void;
   addReference: (reference: SelectionReference) => void;
   removeReference: (id: string) => void;
@@ -42,18 +42,25 @@ interface Drafts {
   discard: (id: string) => void;
 }
 
-export const useDrafts = create<Drafts>((set) => ({
+export const useDrafts = create<Drafts>((set, get) => ({
   conversations: {},
   references: [],
   submissions: {},
   retainSubmission: (id, submission) => set((state) => ({
     submissions: { ...state.submissions, [id]: submission },
   })),
-  releaseSubmission: (id) => set((state) => {
-    const submissions = { ...state.submissions };
-    delete submissions[id];
-    return { submissions };
-  }),
+  finishSubmission: (id, accepted) => {
+    const { submissions, settleReferences, clearAccepted } = get();
+    const sent = submissions[id];
+    if (!sent) return;
+    if (accepted) clearAccepted(id, sent.draft);
+    settleReferences(id, accepted);
+    set((state) => {
+      const submissions = { ...state.submissions };
+      delete submissions[id];
+      return { submissions };
+    });
+  },
   update: (id, field, value) => set((state) => {
     const previous = state.conversations[id] ?? emptyDraft;
     const nextValue = typeof value === "function" ? value(previous[field]) : value;

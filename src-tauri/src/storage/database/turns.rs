@@ -95,6 +95,11 @@ impl Database {
                 }
             };
             tx.execute(
+                "INSERT OR REPLACE INTO reply_prompts(assistant_message_id, user_message_id)
+                 VALUES (?1, ?2)",
+                params![reply_id, user_id],
+            )?;
+            tx.execute(
                 "INSERT INTO turn_admissions VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![request.request_id, id, request.mode.as_str(), request.target_message_id, user_id, reply_id],
             )?;
@@ -162,24 +167,50 @@ impl Database {
         &self,
         turn: &AcceptedTurn,
         include_reply: bool,
-    ) -> AppResult<Vec<ChatMessage>> {
+        after: Option<&str>,
+    ) -> AppResult<Option<Vec<ChatMessage>>> {
+        let end = if include_reply {
+            &turn.assistant_message_id
+        } else {
+            &turn.user_message_id
+        };
         self.with_conn(|conn| {
+            let position = |id: &str| {
+                conn.query_row(
+                    "SELECT created_at, rowid FROM messages WHERE conversation_id = ?1 AND id = ?2",
+                    params![turn.conversation_id, id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+            };
+            let end = position(end)?.ok_or_else(|| AppError::invalid("找不到本轮问题"))?;
+            let start = if let Some(boundary) = after {
+                let Some(start) = position(boundary)?.filter(|start| *start < end) else {
+                    return Ok(None);
+                };
+                start
+            } else {
+                (i64::MIN, i64::MIN)
+            };
             let mut query = conn.prepare(
                 "SELECT id, role, content FROM messages
                   WHERE conversation_id = ?1
-                    AND (created_at, rowid) <= (SELECT created_at, rowid FROM messages WHERE id = ?2)
+                    AND (created_at, rowid) > (?2, ?3) AND (created_at, rowid) <= (?4, ?5)
                     AND (content != '' OR images_json IS NOT NULL)
                   ORDER BY created_at, rowid",
             )?;
-            let rows = query.query_map(params![turn.conversation_id, if include_reply { &turn.assistant_message_id } else { &turn.user_message_id }], |row| {
-                Ok(ChatMessage {
-                    id: Some(row.get(0)?),
-                    role: row.get(1)?,
-                    content: row.get(2)?,
-                    ..ChatMessage::default()
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let rows = query.query_map(
+                params![turn.conversation_id, start.0, start.1, end.0, end.1],
+                |row| {
+                    Ok(ChatMessage {
+                        id: Some(row.get(0)?),
+                        role: row.get(1)?,
+                        content: row.get(2)?,
+                        ..ChatMessage::default()
+                    })
+                },
+            )?;
+            Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
         })
     }
 
@@ -240,8 +271,8 @@ fn read_admission(
                 u.id IS NULL OR r.id IS NULL OR c.id IS NULL
            FROM turn_admissions a
            LEFT JOIN conversations c ON c.id = a.conversation_id
-           LEFT JOIN messages u ON u.id = a.user_message_id
-           LEFT JOIN messages r ON r.id = a.assistant_message_id
+           LEFT JOIN messages u ON u.id = a.user_message_id AND u.conversation_id = a.conversation_id AND u.role = 'user'
+           LEFT JOIN messages r ON r.id = a.assistant_message_id AND r.conversation_id = a.conversation_id AND r.role = 'assistant'
           WHERE a.request_id = ?1",
         [id],
         |row| {
@@ -317,11 +348,40 @@ fn replace_turn(
     }
 
     let user_id = user_for_reply(conn, conv, id)?;
+    let image_reply: bool = conn.query_row(
+        "SELECT generation_kind IS 'image'
+                OR CASE WHEN json_valid(images_json) THEN json_array_length(images_json) > 0 ELSE false END
+           FROM messages WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if image_reply != (request.mode == TurnMode::RetryImage) {
+        return Err(AppError::invalid(
+            "回复的生成类型已变化，请重新打开会话后重试",
+        ));
+    }
+    if request.latest_only {
+        let latest: String = conn.query_row(
+            "SELECT id FROM messages WHERE conversation_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [conv],
+            |row| row.get(0),
+        )?;
+        if latest != id {
+            return Err(AppError::invalid("会话已有更新，请回到最新消息后重新生成"));
+        }
+    }
     conn.execute(
         "UPDATE messages SET content = '', reasoning = NULL, images_json = NULL,
                 provider_id = ?2, model_key = ?3, input_tokens = NULL, output_tokens = NULL,
-                status = 'error', error_json = ?4 WHERE id = ?1",
-        params![id, target.provider_id, target.model_key, interrupted],
+                status = 'error', error_json = ?4, generation_kind = ?5 WHERE id = ?1",
+        params![
+            id,
+            target.provider_id,
+            target.model_key,
+            interrupted,
+            (request.mode == TurnMode::RetryImage).then_some("image")
+        ],
     )?;
     invalidate_summary(conn, conv)?;
     Ok((user_id, id.to_owned()))
@@ -330,14 +390,14 @@ fn replace_turn(
 fn user_for_reply(conn: &Connection, conversation_id: &str, reply: &str) -> AppResult<String> {
     let bound = conn
         .query_row(
-            "SELECT user_message_id FROM turn_admissions
-          WHERE conversation_id = ?1 AND assistant_message_id = ?2
-          ORDER BY rowid DESC LIMIT 1",
-            params![conversation_id, reply],
-            |row| row.get::<_, String>(0),
+            "SELECT user_message_id FROM reply_prompts WHERE assistant_message_id = ?1",
+            [reply],
+            |row| row.get::<_, Option<String>>(0),
         )
         .optional()?;
     if let Some(user) = bound {
+        let user =
+            user.ok_or_else(|| AppError::invalid("备份未记录这条回答的原始问题，无法安全重试"))?;
         let intact = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM messages u JOIN messages a ON a.id = ?3
@@ -354,9 +414,10 @@ fn user_for_reply(conn: &Connection, conversation_id: &str, reply: &str) -> AppR
     conn.query_row(
         "SELECT u.id FROM messages u JOIN messages a ON a.id = ?2
           WHERE u.conversation_id = ?1 AND a.conversation_id = ?1
-            AND u.role = 'user' AND a.role = 'assistant'
-            AND (u.created_at,u.rowid) < (a.created_at,a.rowid)
-          ORDER BY u.created_at DESC,u.rowid DESC LIMIT 1",
+            AND a.role = 'assistant' AND u.role = 'user'
+            AND u.rowid = (SELECT p.rowid FROM messages p
+                            WHERE p.conversation_id = ?1 AND (p.created_at,p.rowid) < (a.created_at,a.rowid)
+                            ORDER BY p.created_at DESC,p.rowid DESC LIMIT 1)",
         params![conversation_id, reply],
         |row| row.get::<_, String>(0),
     )
@@ -411,6 +472,7 @@ mod tests {
             conversation_id: None,
             new_conversation_id: Some("conversation".into()),
             target_message_id: None,
+            latest_only: false,
             mode: TurnMode::Send,
             content: "question".into(),
             images: vec![],
@@ -479,7 +541,7 @@ mod tests {
             "M2"
         );
         reopened.delete_conversation("conversation").unwrap();
-        assert!(reopened.replay_turn(&request).is_err());
+        assert!(reopened.replay_turn(&request).unwrap().is_none());
     }
 
     #[test]
@@ -499,6 +561,94 @@ mod tests {
             .0
             .pending_user_input("conversation", &first)
             .is_err());
+        let backup = fixture.0.export_backup().unwrap();
+        let restored = Database::open(std::path::Path::new(":memory:")).unwrap();
+        restored.import_backup(&backup).unwrap();
+        assert!(restored.pending_user_input("conversation", &first).is_err());
+        assert!(restored.admission("follow-up").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_old_image_still_uses_the_image_path_after_its_first_retry_clears_the_pixels() {
+        let fixture = Fixture::new();
+        let conv = fixture
+            .0
+            .create_conversation("provider", "M1", None)
+            .unwrap();
+        fixture
+            .0
+            .insert_message(&conv.id, "user", "draw", &[], None, None, None, None, None)
+            .unwrap();
+        let reply = fixture
+            .0
+            .insert_message(
+                &conv.id,
+                "assistant",
+                "drawn",
+                &["data:image/png;base64,AAAA".into()],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut retry = request();
+        retry.mode = TurnMode::RetryImage;
+        retry.conversation_id = Some(conv.id.clone());
+        retry.new_conversation_id = None;
+        retry.target_message_id = Some(reply.clone());
+        fixture
+            .0
+            .admit_turn(
+                &TurnTarget {
+                    conversation_id: &conv.id,
+                    ..target()
+                },
+                &retry,
+                None,
+            )
+            .unwrap();
+        let reopened = Database::open(&fixture.1.join("floatai.db")).unwrap();
+        let (page, _) = reopened.message_page(&conv.id, None, false, 20).unwrap();
+        let output = page.last().unwrap();
+        assert_eq!(output.id, reply);
+        assert!(output.images.is_empty());
+        assert_eq!(output.generation_kind.as_deref(), Some("image"));
+        assert_eq!(
+            reopened
+                .pending_user_input(&conv.id, &retry)
+                .unwrap()
+                .content,
+            "draw"
+        );
+    }
+
+    #[test]
+    fn latest_only_retry_leaves_a_historical_answer_intact() {
+        let fixture = Fixture::new();
+        let mut input = request();
+        let original = fixture
+            .0
+            .admit_turn(&target(), &input, Some("original answer"))
+            .unwrap();
+        input.request_id = "later".into();
+        input.conversation_id = Some("conversation".into());
+        input.new_conversation_id = None;
+        fixture
+            .0
+            .admit_turn(&target(), &input, Some("later answer"))
+            .unwrap();
+        input.mode = TurnMode::Retry;
+        input.request_id = "regenerate".into();
+        input.latest_only = true;
+        input.target_message_id = Some(original.assistant_message_id);
+        assert!(fixture.0.admit_turn(&target(), &input, None).is_err());
+        assert_eq!(
+            fixture.0.list_messages("conversation").unwrap()[1].content,
+            "original answer"
+        );
+        assert!(fixture.0.admission("regenerate").unwrap().is_none());
     }
 
     #[test]

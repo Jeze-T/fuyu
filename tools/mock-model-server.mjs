@@ -72,6 +72,7 @@ const SAMPLE_PNG =
 function readBody(req) {
   return new Promise((resolve) => {
     let raw = "";
+    req.setEncoding("utf8");
     req.on("data", (chunk) => {
       raw += chunk;
     });
@@ -145,8 +146,17 @@ const server = createServer(async (req, res) => {
     record({ url, model: body.model, stream: Boolean(body.stream), text: lastText || body.prompt,
       messages: messages.length, system: messages[0]?.role === "system" ? messages[0].content : null,
       tools: toolInfo.all.length,
+      summary: messages.find(({ role, content }) => role === "system" && typeof content === "string" && content.startsWith("以下是对本次对话更早内容的摘要"))?.content ?? null,
+      recent: messages.filter(({ role }) => role === "user" || role === "assistant").slice(-3).map(({ content }) => content),
       toolResults: messages.filter(({ role }) => role === "tool").map(({ content }) => String(content)),
     });
+    if (lastText.startsWith("acceptance-error-body-")) {
+      res.writeHead(401, { "content-type": "application/json", "content-length": 4096 });
+      res.write('{"error":');
+      await hold(lastText, res);
+      res.destroy();
+      return;
+    }
     if (lastText.startsWith("acceptance-hold-")) await hold(lastText, res);
     if (res.destroyed) return;
   }

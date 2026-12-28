@@ -20,7 +20,6 @@ function streamingState(): ChatStreamState {
     messages: [makeUserMessage("u1", "你好", 1)],
     live: { c1: makeAssistantPlaceholder("m1", 2) },
     routes: { r1: ROUTE },
-    streamingId: "m1",
     activeId: "c1",
   };
 }
@@ -129,7 +128,7 @@ describe("reduceChatEvent · 增量", () => {
 });
 
 describe("reduceChatEvent · 终态", () => {
-  it("finish 清掉 streamingId 与路由，但消息留在 live 里等结算", () => {
+  it("finish 清掉路由，但消息留在 live 里等结算", () => {
     const state = streamingState();
     const next = apply(
       state,
@@ -137,7 +136,6 @@ describe("reduceChatEvent · 终态", () => {
     );
 
     expect(next.live.c1.streaming).toBe(false);
-    expect(next.streamingId).toBeNull();
     expect(next.routes.r1).toBeUndefined();
     // 关键：消息还在。结算要等一次「回数据库读」的异步往返，
     // 现在删掉它界面上会闪一下。
@@ -152,7 +150,6 @@ describe("reduceChatEvent · 终态", () => {
     );
     expect(next.live.c1.cancelled).toBe(true);
     expect(next.live.c1.streaming).toBe(false);
-    expect(next.streamingId).toBeNull();
   });
 
   it("error 把错误挂到气泡上并保留可重试标记", () => {
@@ -177,15 +174,7 @@ describe("reduceChatEvent · 终态", () => {
     expect(next.live.c1.streaming).toBe(false);
   });
 
-  it("只清掉属于自己的 streamingId", () => {
-    const state = streamingState();
-    state.streamingId = "别的消息";
-    const next = apply(
-      state,
-      reduceChatEvent(state, { type: "finish", requestId: "r1", seq: 1, reason: null }),
-    );
-    expect(next.streamingId).toBe("别的消息");
-  });
+
 });
 
 describe("reduceChatEvent · 无关事件", () => {
@@ -362,39 +351,26 @@ describe("reduceChatEvent · 工具时间线", () => {
 });
 
 describe("dropConversation", () => {
-  it("删掉该会话的在飞气泡、路由，并清掉 streamingId", () => {
+  it("删掉该会话的在飞气泡与路由", () => {
     const state = streamingState();
     const patch = dropConversation(state, "c1");
 
     expect(patch.live).toEqual({});
     expect(patch.routes).toEqual({});
-    expect(patch.streamingId).toBeNull();
   });
 
   it("不动其他会话", () => {
     const state = streamingState();
     state.live.c2 = makeAssistantPlaceholder("m2", 4);
     state.routes.r2 = { messageId: "m2", conversationId: "c2" };
-    state.streamingId = "m1";
 
     const patch = dropConversation(state, "c1");
 
     expect(Object.keys(patch.live ?? {})).toEqual(["c2"]);
     expect(Object.keys(patch.routes ?? {})).toEqual(["r2"]);
-    // m1 没了，但 streamingId 指的是 m1 —— 必须清掉，
-    // 否则发送按钮会永远停在「停止」上。
-    expect(patch.streamingId).toBeNull();
   });
 
-  it("删的不是正在流式的会话时，streamingId 保持不变", () => {
-    const state = streamingState();
-    state.live.c2 = makeAssistantPlaceholder("m2", 4);
-    state.routes.r2 = { messageId: "m2", conversationId: "c2" };
-    state.streamingId = "m2";
 
-    const patch = dropConversation(state, "c1");
-    expect(patch.streamingId).toBe("m2");
-  });
 });
 
 describe("toUiMessages", () => {

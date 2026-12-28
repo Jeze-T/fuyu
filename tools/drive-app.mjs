@@ -612,6 +612,236 @@ const scenarios = {
     assert(latest.conversation.summaryMessageCount > 0, "达到预算阈值后生成并提交摘要");
     const actual = (await mockState()).observed.find((item) => item.text === "超过两百条消息后的完整新问题");
     assert(actual?.messages < 204, "真实模型请求使用摘要和近期消息");
+    assert(actual.summary?.includes(latest.conversation.summary), "出站请求确实包含库中的摘要正文");
+    assert(actual.recent[0] === conversation.messages.at(-2).content &&
+      actual.recent[1] === conversation.messages.at(-1).content &&
+      actual.recent[2] === "超过两百条消息后的完整新问题",
+    "实际模型输入逐字保留最近完整问答和当前问题");
+  },
+
+  async personalReviewRequests() {
+    if (!args.acceptance) throw new Error("需要独立验收环境");
+    const suffix = crypto.randomUUID();
+    const request = (label, content) => ({
+      requestId: `review-${label}-${suffix}`,
+      newConversationId: `review-conversation-${label}-${suffix}`,
+      providerId: "acceptance-mock", modelKey: "mock-model", mode: "send", content,
+    });
+    const hanging = request("hanging", `acceptance-error-body-${suffix}`);
+    const waiting = request("waiting", `验收停止后获得额度 ${suffix}`);
+    const early = request("early", `验收提前取消 ${suffix}`);
+    const compare = `review-compare-${suffix}`;
+    const compareText = `验收提前取消对比 ${suffix}`;
+    const status = (item) => ipc("chat_task_state", { requestId: item.requestId });
+    await ipc("update_settings", { patch: { maxConcurrentGenerations: 1 } });
+    try {
+      await ipc("chat_submit", { request: hanging });
+      await eventually(async () => (await mockState()).waiting.includes(hanging.content), "错误响应头已发且正文挂起");
+      await ipc("chat_submit", { request: waiting });
+      assert(await status(waiting) === "queued", "错误正文占用唯一额度，第二条请求确实在排队");
+      await ipc("chat_cancel", { requestId: hanging.requestId });
+      await eventually(async () => (await mockState()).observed.some(({ text }) => text === waiting.content), "取消后等待请求获得额度", 3000);
+      await ipc("delete_conversation", { id: hanging.newConversationId });
+      assert(!(await mockState()).waiting.includes(hanging.content), "错误响应连接关闭且可删除该会话");
+
+      assert(await ipc("chat_cancel", { requestId: early.requestId, pendingStart: true }), "Rust 受理启动前的聊天停止");
+      const turn = await ipc("chat_submit", { request: early });
+      await eventually(async () => !await status(early), "提前取消的聊天完成结算");
+      const detail = await ipc("get_conversation", { id: turn.conversationId });
+      assert(detail.messages.at(-1).status === "cancelled", "提前取消写入聊天终态");
+
+      await ipc("chat_cancel", { requestId: compare, pendingStart: true });
+      await ipc("chat_send", { request: {
+        requestId: compare, providerId: "acceptance-mock", modelKey: "mock-model",
+        messages: [{ role: "user", content: compareText }], enableTools: false,
+      } });
+      await eventually(async () => !await status({ requestId: compare }), "提前取消的对比完成结算");
+      assert(!(await mockState()).observed.some(({ text }) => text === early.content || text === compareText),
+        "聊天和对比在 Rust 注册前收到停止后均为零 HTTP");
+      const late = request("clear-late", `验收清空后到达的旧提交 ${suffix}`);
+      await ipc("clear_all_history", { pendingRequests: [late.requestId] });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const rejected = await ipc("chat_submit", { request: late }).then(() => false, () => true);
+        assert(rejected, "清空历史后拒绝迟到的旧首发及重放");
+      }
+      assert(dbCounts().conversations === 0 && !(await mockState()).observed.some(({ text }) => text === late.content),
+        "迟到的旧首发没有重建会话或发 HTTP");
+    } finally {
+      await fetch(`${MOCK}/release`, { method: "POST" });
+      await ipc("update_settings", { patch: { maxConcurrentGenerations: 5 } });
+    }
+  },
+
+  async personalReviewDraftAndWrites() {
+    if (!args.acceptance) throw new Error("需要独立验收环境");
+    await expandWindow();
+    const writeText = (text) => evalJs(`
+      window.__dsh.setValue(document.querySelector(".composer textarea"), ${JSON.stringify(text)});
+      return true;
+    `);
+    await evalJs(`document.querySelector(".sidebar-new").click(); return true;`);
+    await writeText("首发超出预算".repeat(1800));
+    await evalJs(`
+      const editor = document.querySelector(".composer textarea");
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const clipboard = new DataTransfer();
+      clipboard.items.add(new File([blob], "review-draft.png", { type: "image/png" }));
+      editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }));
+      return true;
+    `);
+    await waitFor("document.querySelector('.composer .attachment img')", "首发草稿图片已读入");
+    const before = dbCounts();
+    await evalJs(`
+      document.querySelector(".send-button").click();
+      document.querySelector(".sidebar-new").click();
+      return true;
+    `);
+    await waitFor('window.__dsh.byText(".hit-item", "恢复草稿")', "等待首发拒绝时仍有恢复入口");
+    assert(await evalJs('return !document.querySelector(".composer textarea").value && !document.querySelector(".composer .attachment img");'),
+      "下一段对话有独立的空草稿");
+    await evalJs('window.__dsh.clickText(".hit-item", "恢复草稿"); return true;');
+    await waitFor('document.querySelector(".toast-text")?.textContent.includes("超过输入预算")', "恢复后看到本草稿的错误");
+    assert(await evalJs('return document.querySelector(".composer textarea").value.startsWith("首发超出预算") && !!document.querySelector(".composer .attachment img");'),
+      "正文与截图均可取回");
+    assert(dbCounts().conversations === before.conversations, "被拒的首发未建库");
+    await evalJs(`document.querySelector(".sidebar-new").click(); return true;`);
+    await writeText("验收结算写入故障");
+
+    const database = new DatabaseSync(dbPath());
+    database.exec(`CREATE TRIGGER acceptance_block_final BEFORE UPDATE OF status ON messages
+      WHEN new.role = 'assistant' AND new.content LIKE '%验收结算写入故障%'
+      BEGIN SELECT RAISE(FAIL, 'acceptance final update blocked'); END;`);
+    try {
+      await evalJs('document.querySelector(".send-button").click(); return true;');
+      await waitFor('document.querySelector(".bubble-error-text")?.textContent.includes("acceptance final update blocked")',
+        "终态 SQL 写入失败展示真实错误");
+      assert(await evalJs('return document.querySelector(".from-ai")?.textContent.includes("mock 回复");'),
+        "真实流式内容仍在助手气泡");
+      assert(database.prepare("SELECT error_json FROM messages WHERE role = 'assistant' ORDER BY rowid DESC LIMIT 1").get().error_json.includes("interrupted"),
+        "SQLite 确实仍是受理占位，界面保留了流式内容");
+    } finally {
+      database.exec("DROP TRIGGER acceptance_block_final");
+      database.close();
+    }
+  },
+
+  async personalReviewSummary() {
+    if (!args.acceptance) throw new Error("需要独立验收环境");
+    const id = `review-summary-${crypto.randomUUID()}`;
+    const providerId = "acceptance-mock";
+    const modelKey = "mock-model";
+    const importFixture = async (suffix, source, summary = "") => {
+      const conversationId = `${id}-${suffix}`;
+      const messages = source.map((content, index) => ({
+        id: `${conversationId}-${index}`, role: index % 2 ? "assistant" : "user",
+        content, createdAt: index + 1,
+      }));
+      const conversation = { id: conversationId, providerId, modelKey, messages };
+      if (summary) Object.assign(conversation, {
+        summary, summaryCoveredMessageId: messages[1].id, summaryMessageCount: 2,
+      });
+      await ipc("import_history", { json: JSON.stringify({
+        app: "fuyu", version: 1, exportedAt: 0, consistentSnapshot: true, conversations: [conversation],
+      }) });
+      return conversationId;
+    };
+    const sendQuestion = async (conversationId, content) => {
+      const requestId = crypto.randomUUID();
+      await ipc("chat_submit", { request: { requestId, conversationId, providerId, modelKey, mode: "send", content } });
+      await eventually(async () => !await ipc("chat_task_state", { requestId }), "摘要复验问答结算", 45_000);
+      return (await mockState()).observed.find(({ stream, text }) => stream && text === content);
+    };
+    try {
+      await ipc("update_settings", { patch: { contextBudgetTokens: 32000 } });
+      const question = "最近完整问题".repeat(2350);
+      const answer = "最近完整回答".repeat(2350);
+      const source = await importFixture("recent", ["较早问题".repeat(275), "较早回答".repeat(275), question, answer]);
+      const input = "最近一轮保留验收".repeat(120);
+      const observed = await sendQuestion(source, input);
+      const expected = [question, answer, input];
+      assert(observed?.summary && expected.every((text, index) => observed.recent[index] === text),
+        "最近一轮超过默认原文配额时，实际请求仍包含完整近端问答和较早摘要；"
+        + JSON.stringify({
+          hasSummary: Boolean(observed?.summary),
+          receivedLengths: observed?.recent.map((content) => content?.length),
+          expectedLengths: expected.map((content) => content.length),
+        }));
+
+      const previous = "旧摘要事实".repeat(300);
+      const small = await importFixture("smaller", ["要点甲".repeat(80), "要点乙".repeat(80), "最近问题", "最近回答"], previous);
+      assert((await ipc("get_conversation_metadata", { id: small })).summary === previous, "真实库中已写入大预算旧摘要");
+      await ipc("update_settings", { patch: { contextBudgetTokens: 1000 } });
+      const shrunk = await sendQuestion(small, "预算下调后重建摘要");
+      const restored = await ipc("get_conversation_metadata", { id: small });
+      assert(shrunk?.summary && restored.summary && restored.summary !== previous && shrunk.summary.includes(restored.summary),
+        "预算从 32000 降为 1000 后重建摘要，并在本轮实际请求送出");
+    } finally {
+      await ipc("update_settings", { patch: { contextBudgetTokens: 8000 } });
+    }
+  },
+
+  async personalReviewSettings() {
+    if (!args.acceptance) throw new Error("需要独立验收环境");
+    await openSettings();
+    await switchTab("对话");
+    for (const [label, field] of [["角色", "roles"], ["技能", "skills"]]) {
+      const name = `验收自定义${label}`;
+      await evalJs(`
+        window.__dsh.clickText(".role-editor button", ${JSON.stringify("+ 新增" + label)});
+        return true;
+      `);
+      await waitFor(`document.querySelector('input[aria-label="${label}名称"]')`, "出现可填写的新增表单");
+      assert(!(await ipc("get_config"))[field].some(({ name: item }) => item === name), "等待有效提示词才持久化");
+      await evalJs(`
+        window.__dsh.setValue(document.querySelector('input[aria-label="${label}名称"]'), ${JSON.stringify(name)});
+        window.__dsh.setValue(document.querySelector('textarea[aria-label="${label}提示词"]'), "验收提示词");
+        return true;
+      `);
+      await evalJs(`window.__dsh.clickText(".role-editor button", ${JSON.stringify("保存" + label)}); return true;`);
+      await eventually(async () => (await ipc("get_config"))[field].some((item) => item.name === name && item.prompt === "验收提示词"),
+        `自定义${label}通过真实 IPC 保存`);
+      await waitFor(`[...document.querySelectorAll(".role-row .role-name")].some((item) => item.value === ${JSON.stringify(name)})`,
+        "保存后编辑器显示新项目");
+      await evalJs(`
+        const row = [...document.querySelectorAll(".role-row")].find((item) => item.querySelector(".role-name")?.value === ${JSON.stringify(name)});
+        window.__dsh.setValue(row.querySelector("textarea"), "删除时尚未防抖的编辑");
+        const saved = window.confirm;
+        try {
+          window.confirm = () => true;
+          row.querySelector(".role-delete").click();
+        } finally { window.confirm = saved; }
+        return true;
+      `);
+      await eventually(async () => !(await ipc("get_config"))[field].some((item) => item.name === name), "删除写入已完成");
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      assert(!(await ipc("get_config"))[field].some((item) => item.name === name), "卸载补交未恢复已删除项目");
+    }
+    await switchTab("数据");
+    const database = new DatabaseSync(dbPath());
+    database.exec(`CREATE TRIGGER acceptance_block_clear BEFORE DELETE ON conversations
+      BEGIN SELECT RAISE(FAIL, 'acceptance clear blocked'); END;`);
+    try {
+      const confirms = await evalJs(`
+        const clear = window.__dsh.byText(".danger-button", "清空全部历史");
+        const saved = window.confirm;
+        let calls = 0;
+        try {
+          window.confirm = () => { calls++; return true; };
+          clear.click();
+          clear.click();
+        } finally { window.confirm = saved; }
+        return calls;
+      `);
+      assert(confirms === 1, "连续点击只确认一次清空");
+      await waitFor('document.querySelector(".toast-text")?.textContent.includes("acceptance clear blocked")', "实际清空错误由设置页提示");
+      assert(await evalJs('return !!document.querySelector(".app") && !document.querySelector(".boot-failure");'), "清空失败后主界面仍可操作");
+    } finally {
+      database.exec("DROP TRIGGER acceptance_block_clear");
+      database.close();
+      await closeSettings();
+    }
   },
 
   /**
@@ -825,10 +1055,12 @@ const scenarios = {
     await new Promise((r) => setTimeout(r, 200));
     await evalJs(`window.__dsh.clickText("button", "发送"); return true;`);
 
-    await waitFor(`document.body.innerText.includes("【mock 回复】")`, "流式回复出现", 30000);
+    await waitFor(`[...document.querySelectorAll(".from-ai")].some((row) =>
+      row.innerText.includes("【mock 回复】") && row.innerText.includes(${JSON.stringify(question)})) &&
+      !document.querySelector(".send-button.stop")`, "本轮流式回复出现并落库", 30000);
     const shown = await evalJs(`
-      const bubbles = Array.from(document.querySelectorAll('[class*="message"], [class*="bubble"]'));
-      const last = bubbles.filter((el) => el.innerText.includes("mock 回复")).at(-1);
+      const bubbles = Array.from(document.querySelectorAll(".from-ai"));
+      const last = bubbles.find((el) => el.innerText.includes(${JSON.stringify(question)}));
       return {
         text: last ? last.innerText.replace(/\\n+/g, " ").slice(0, 160) : "(没找到气泡)",
         count: bubbles.length,
@@ -964,6 +1196,13 @@ const scenarios = {
       return true;
     `);
     await waitFor(`!document.querySelector(".sidebar")`, "收起覆盖聊天区的历史侧栏");
+    await waitFor(`(() => {
+      const button = ${thumbnail};
+      if (!button) return false;
+      button.scrollIntoView({ block: "center" });
+      const box = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+    })()`, "本轮图片按钮的中心可接收真实点击");
     await clickReal(thumbnail);
     await waitFor(`document.querySelector(".image-preview[open] .image-preview-stage img")?.naturalWidth === 480`, "点击助手图片显示预览");
     assert(await evalJs(`const img = document.querySelector(".image-preview-stage img");

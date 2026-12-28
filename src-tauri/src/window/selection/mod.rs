@@ -106,11 +106,20 @@ pub fn trigger(app: &AppHandle) {
 pub fn keep_action_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
         let app = app.clone();
-        window.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        window.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 close(&app);
             }
+            WindowEvent::Focused(false) => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    let target = app.clone();
+                    let _ = app.run_on_main_thread(move || manager::hide_main_on_blur(&target));
+                });
+            }
+            _ => {}
         });
     }
 }
@@ -472,7 +481,8 @@ pub fn selection_action(
                     cancellation,
                 );
                 if !is_current(&app, &id) {
-                    app.state::<crate::state::AppState>().cancel(&request_id);
+                    app.state::<crate::state::AppState>()
+                        .cancel(&request_id, false);
                 } else if let Err(error) = result {
                     let _ = app.emit_to(LABEL, "selection-translation-error", (&request_id, error));
                 }
@@ -525,7 +535,17 @@ fn show_at(window: &WebviewWindow, origin: Origin, translation: bool) {
     let (width, height) = if translation {
         (336.0, 220.0)
     } else {
-        (224.0, 44.0)
+        let Some(config) = window
+            .app_handle()
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|item| item.label == LABEL)
+        else {
+            return;
+        };
+        (config.width, config.height)
     };
     let _ = window.set_size(LogicalSize::new(width, height));
     if let Ok(Some(monitor)) = window.monitor_from_point(f64::from(origin.x), f64::from(origin.y)) {

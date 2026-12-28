@@ -68,6 +68,8 @@ function labelsFor(targets: CompareTarget[]): Record<string, string> {
   return labels;
 }
 
+const starting = new Set<string>();
+
 export const useCompare = create<CompareStore>((set, get) => ({
   open: false,
   question: "",
@@ -109,6 +111,7 @@ export const useCompare = create<CompareStore>((set, get) => ({
 
     const normalized = normalizeTargets(targets);
     const next = makeResults(normalized, labelsFor(normalized), () => newRequestId());
+    next.forEach(({ requestId }) => starting.add(requestId));
     set({ results: next, submittedQuestion: question.trim(), notice: null });
 
     // 并发发出去。`chat_send` 是**立刻返回**的（真正的流在后面 spawn），
@@ -134,6 +137,8 @@ export const useCompare = create<CompareStore>((set, get) => ({
                 : r,
             ),
           }));
+        } finally {
+          starting.delete(result.requestId);
         }
       }),
     );
@@ -142,7 +147,10 @@ export const useCompare = create<CompareStore>((set, get) => ({
   stopAll: async () => {
     const running = get().results.filter((r) => r.streaming);
     await Promise.all(
-      running.map((r) => api.chatCancel(r.requestId).catch(() => false)),
+      running.map(({ requestId }) => {
+        const cancellation = starting.has(requestId) ? api.chatCancel(requestId, true) : api.chatCancel(requestId);
+        return cancellation.catch(() => false);
+      }),
     );
   },
 

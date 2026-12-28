@@ -67,7 +67,7 @@ interface ConfigState {
   loaded: boolean;
   error: string | null;
   load: () => Promise<void>;
-  patch: (patch: SettingsPatch) => Promise<void>;
+  patch: (patch: SettingsPatch | ((config: AppConfig) => SettingsPatch | null)) => Promise<void>;
   setShortcut: (shortcut: string) => Promise<void>;
   setQuickActionShortcut: (shortcut: string) => Promise<void>;
   /** 重置设置（保留服务商与密钥）。 */
@@ -83,7 +83,7 @@ function queueWrite(write: () => Promise<void>): Promise<void> {
   return next;
 }
 
-export const useConfig = create<ConfigState>((set) => ({
+export const useConfig = create<ConfigState>((set, get) => ({
   config: null,
   info: null,
   loaded: false,
@@ -100,7 +100,10 @@ export const useConfig = create<ConfigState>((set) => ({
     }
   },
 
-  patch: (patch) => queueWrite(async () => {
+  patch: (change) => queueWrite(async () => {
+    const current = get().config;
+    const patch = typeof change === "function" ? current && change(current) : change;
+    if (!patch) return;
     try {
       const config = await api.updateSettings(patch);
       applyTheme(config.theme);

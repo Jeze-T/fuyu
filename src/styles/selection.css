@@ -43,7 +43,7 @@ nav,
 }
 
 nav {
-  height: 44px;
+  height: 100vh;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   align-items: stretch;

@@ -94,6 +94,7 @@ export function Composer() {
   const live = useChat((s) => s.live);
   const routes = useChat((s) => s.routes);
   const activeId = useChat((s) => s.activeId);
+  const historyAnchor = useChat((s) => s.historyAnchor);
   const messages = useMemo(
     () => visibleMessages({ messages: stored, live, activeId }),
     [stored, live, activeId],
@@ -267,10 +268,11 @@ export function Composer() {
   };
 
   const savedSubmission = useDrafts((state) => state.submissions[draftKey]);
-  const canSend = Boolean(savedSubmission || text.trim() || attachments.length || files.length || references.length);
+  const savingModel = useChat((state) => Boolean(state.savingModel[draftKey]));
+  const canSend = !savingModel && Boolean(savedSubmission || text.trim() || attachments.length || files.length || references.length);
   const submit = async () => {
     const chat = useChat.getState();
-    if (busy || !canSend || (chat.activeId ?? chat.draftId) !== draftKey ||
+    if (busy || !canSend || chat.savingModel[draftKey] || (chat.activeId ?? chat.draftId) !== draftKey ||
         chat.loadingMessages || Object.values(chat.routes).some((route) => route.conversationId === draftKey)) return;
     const drafts = useDrafts.getState();
     let submission = drafts.submissions[draftKey];
@@ -282,12 +284,7 @@ export function Composer() {
       submission = { draft, content, skillId: outgoing.skillId };
       drafts.retainSubmission(draftKey, submission);
     }
-    const accepted = await send(submission.content, submission.draft.images.map(({ url }) => url), submission.skillId);
-    if (accepted) drafts.clearAccepted(draftKey, submission.draft);
-    if (accepted || !useChat.getState().submissionUncertain(draftKey)) {
-      drafts.settleReferences(draftKey, accepted);
-      drafts.releaseSubmission(draftKey);
-    }
+    await send(submission.content, submission.draft.images.map(({ url }) => url), submission.skillId);
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -354,8 +351,8 @@ export function Composer() {
         >
           🔧 {toolsEnabled ? "工具开" : "工具关"}
         </button>
-        {!busy && lastIsAssistant && messages.length > 0 ? (
-          <button className="ghost-button" onClick={() => void regenerate()}>
+        {!busy && !historyAnchor && lastIsAssistant ? (
+          <button className="ghost-button" disabled={savingModel} onClick={() => void regenerate()}>
             ↻ 重新生成
           </button>
         ) : null}

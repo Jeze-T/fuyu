@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   listConversations: vi.fn(),
   setConversationModel: vi.fn(),
   deleteMessage: vi.fn(),
+  deleteConversation: vi.fn(),
 }));
 
 vi.mock("../services/api", () => ({ api }));
@@ -50,8 +51,9 @@ function accepted(request: ChatSubmitRequest): AcceptedTurn {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 beforeEach(() => {
@@ -70,7 +72,7 @@ describe("chat admission", () => {
   it("keeps input when a model or a loaded conversation is unavailable", async () => {
     useProviders.setState({ state: null });
     expect(await useChat.getState().send("my question")).toBe(false);
-    expect(useChat.getState().error).toContain("模型");
+    expect(useChat.getState().conversationErrors[useChat.getState().draftId]).toContain("模型");
     useChat.setState({ activeId: "A", loadingMessages: true });
     expect(await useChat.getState().send("my question")).toBe(false);
     expect(api.chatSubmit).not.toHaveBeenCalled();
@@ -81,7 +83,7 @@ describe("chat admission", () => {
     expect(await useChat.getState().send("question")).toBe(false);
     expect(useChat.getState().routes).toEqual({});
     expect(useChat.getState().live).toEqual({});
-    expect(useChat.getState().error).toContain("API Key");
+    expect(useChat.getState().conversationErrors[useChat.getState().draftId]).toContain("API Key");
   });
 
   it("blocks double submission into A while independently accepting B", async () => {
@@ -181,6 +183,152 @@ describe("chat admission", () => {
 });
 
 describe("history and draft ownership", () => {
+  it("recovers a first draft and its image after leaving during a rejected submission", async () => {
+    const chat = useChat.getState();
+    const id = chat.draftId;
+    const drafts = useDrafts.getState();
+    drafts.update(id, "text", "original question");
+    drafts.update(id, "images", [{ id: "image", url: "data:image/png;base64,AAAA" }]);
+    const draft = useDrafts.getState().conversations[id];
+    drafts.retainSubmission(id, { draft, content: draft.text, skillId: null });
+    const wait = deferred<AcceptedTurn>();
+    api.chatSubmit.mockImplementationOnce(() => wait.promise);
+    const send = chat.send(draft.text, draft.images.map(({ url }) => url));
+    await chat.newConversation();
+    const next = useChat.getState().draftId;
+    drafts.update(next, "text", "another draft");
+    wait.reject({ code: "invalid_input", message: "超出预算" });
+    expect(await send).toBe(false);
+    expect(useChat.getState().conversationErrors[next]).toBeUndefined();
+    expect(useChat.getState().parkedDrafts).toHaveProperty(id);
+    chat.restoreDraft(id);
+    expect(useChat.getState().draftId).toBe(id);
+    expect(useChat.getState().conversationErrors[id]).toContain("超出预算");
+    expect(useDrafts.getState().conversations[id]).toEqual(draft);
+    expect(useChat.getState().parkedDrafts).toHaveProperty(next);
+  });
+
+  it("holds sending while the selected model is being written", async () => {
+    useChat.setState({ activeId: "A" });
+    const write = deferred<void>();
+    api.setConversationModel.mockImplementationOnce(() => write.promise);
+    const chat = useChat.getState();
+    const selecting = chat.selectModel("local", "M2");
+    expect(await chat.send("wrong if sent now")).toBe(false);
+    expect(api.chatSubmit).not.toHaveBeenCalled();
+    write.resolve();
+    await selecting;
+    expect(await chat.send("send to new model")).toBe(true);
+    expect(api.chatSubmit.mock.calls[0][0].modelKey).toBe("M2");
+  });
+
+  it("requires confirmation of the original request before changing its model", async () => {
+    useChat.setState({ activeId: "A" });
+    const chat = useChat.getState();
+    const pending = deferred<AcceptedTurn>();
+    api.chatSubmit.mockImplementationOnce(() => pending.promise);
+    api.chatAdmission.mockRejectedValueOnce("receipt unavailable");
+    const sending = chat.send("question");
+    await chat.selectModel("local", "M2");
+    expect(api.setConversationModel).not.toHaveBeenCalled();
+    pending.reject("transport failed");
+    expect(await sending).toBe(false);
+    await chat.selectModel("local", "M2");
+    expect(api.setConversationModel).not.toHaveBeenCalled();
+    expect(useChat.getState().conversationErrors.A).toContain("尚待确认");
+    expect(await chat.send("question")).toBe(true);
+    expect(api.chatSubmit.mock.calls[1][0]).toEqual(api.chatSubmit.mock.calls[0][0]);
+    await chat.selectModel("local", "M2");
+    expect(api.setConversationModel).toHaveBeenCalledWith("A", "local", "M2");
+  });
+
+  it("resolves the retained request even after its provider is removed", async () => {
+    useChat.setState({ activeId: "A" });
+    const chat = useChat.getState();
+    api.chatSubmit.mockRejectedValueOnce("transport failed");
+    expect(await chat.send("question")).toBe(false);
+    useProviders.setState({ state: { providers: [], defaultProviderId: null, defaultModelKey: null } });
+    api.chatSubmit.mockRejectedValueOnce({ code: "busy", message: "会话正在受理" });
+    expect(await chat.send("question")).toBe(false);
+    expect(chat.admissionTarget("A")?.modelKey).toBe("M1");
+    api.chatSubmit.mockRejectedValueOnce({ code: "invalid_input", message: "服务商已经删除" });
+    expect(await chat.send("question")).toBe(false);
+    expect(chat.admissionTarget("A")).toBeNull();
+    expect(api.chatSubmit.mock.calls.map(([request]) => request.requestId)).toEqual([
+      api.chatSubmit.mock.calls[0][0].requestId,
+      api.chatSubmit.mock.calls[0][0].requestId,
+      api.chatSubmit.mock.calls[0][0].requestId,
+    ]);
+  });
+
+  it("shows a stored image after reopening during a superseded terminal reload", async () => {
+    useChat.setState({ activeId: "A" });
+    const chat = useChat.getState();
+    await chat.generateImage("picture");
+    const turn = accepted(api.chatSubmit.mock.calls[0][0]);
+    const delayed = deferred<unknown>();
+    api.getConversation.mockImplementationOnce(() => delayed.promise);
+    chat.handleEvent({ type: "finish", requestId: turn.requestId, reason: "stop", seq: 3 });
+    const done = { conversation: conversation("A"), hasOlder: false, messages: [{
+      ...stored(turn.assistantMessageId, "assistant", "image"),
+      generationKind: "image" as const, images: ["data:image/png;base64,AAAA"],
+    }] };
+    api.getConversation.mockResolvedValue(done);
+    await chat.selectConversation("A");
+    delayed.resolve(done);
+    await vi.waitFor(() => expect(useChat.getState().live.A).toBeUndefined());
+    expect(useChat.getState().messages[0].images).toHaveLength(1);
+  });
+
+  it.each([false, true])("settles references when deleting a conversation with unknown admission, accepted=%s", async (acceptedByDatabase) => {
+    useChat.setState({ activeId: "A" });
+    const drafts = useDrafts.getState();
+    drafts.update("A", "text", "question");
+    drafts.addReference({ captureId: "quote", text: "selection reference" });
+    drafts.reserveReferences("A");
+    drafts.retainSubmission("A", { draft: useDrafts.getState().conversations.A, content: "question", skillId: null });
+    api.chatSubmit.mockRejectedValueOnce("lost acknowledgement");
+    api.chatAdmission.mockRejectedValueOnce("follow-up IPC failed");
+    expect(await useChat.getState().send("question")).toBe(false);
+    const [{ requestId }] = api.chatSubmit.mock.calls[0];
+    api.deleteConversation.mockResolvedValueOnce(acceptedByDatabase ? [requestId] : []);
+    await useChat.getState().deleteConversation("A");
+    expect(api.deleteConversation).toHaveBeenCalledWith("A", [requestId]);
+    expect(useDrafts.getState().submissions.A).toBeUndefined();
+    expect(useDrafts.getState().reserveReferences("B").length).toBe(acceptedByDatabase ? 0 : 1);
+  });
+
+  it("does not use the last item of a search page as a regeneration target", async () => {
+    useChat.setState({
+      activeId: "A", historyAnchor: "old",
+      messages: toUiMessages([stored("old", "assistant", "old answer")]),
+    });
+    await useChat.getState().regenerate();
+    expect(api.chatSubmit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the streamed answer and storage error when the DB still has the interrupted placeholder", async () => {
+    useChat.setState({ activeId: "A" });
+    await useChat.getState().send("question");
+    const [request] = api.chatSubmit.mock.calls[0];
+    const turn = accepted(request);
+    const placeholder: StoredMessage = {
+      ...stored(turn.assistantMessageId, "assistant", ""),
+      status: "error", error: { code: "interrupted", message: "上次生成未完成", retryable: true },
+    };
+    api.getConversation.mockResolvedValue({
+      conversation: conversation("A"), messages: [placeholder], hasOlder: false,
+    });
+    useChat.getState().handleEvent({ type: "delta", requestId: request.requestId, seq: 1, text: "streamed reply" });
+    useChat.getState().handleEvent({
+      type: "error", requestId: request.requestId, seq: 2,
+      code: "history_write_failed", message: "保存回答失败", retryable: true,
+    });
+    await vi.waitFor(() => expect(useChat.getState().messages.slice(-1)[0]).toMatchObject({
+      content: "streamed reply", error: { code: "history_write_failed" },
+    }));
+  });
+
   it("does not display an earlier load after switching away and back", async () => {
     const first = deferred<unknown>();
     api.getConversation.mockImplementationOnce(() => first.promise);

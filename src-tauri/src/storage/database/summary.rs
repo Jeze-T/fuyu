@@ -1,21 +1,26 @@
 use rusqlite::params;
 
 use super::Database;
+use crate::agent::context::{IMAGE_BASE64_BYTES_PER_TOKEN, IMAGE_BASE64_SCALE, MIN_IMAGE_TOKENS};
 use crate::errors::AppResult;
 
 pub struct SummarySnapshot {
     pub revision: i64,
     pub text: String,
     pub boundary: Option<String>,
+    pub count: usize,
 }
 
 impl Database {
     pub fn summary_snapshot(&self, id: &str) -> AppResult<SummarySnapshot> {
         self.with_conn(|conn| {
             Ok(conn.query_row(
-                "SELECT history_revision, summary, summary_covered_message_id FROM conversations WHERE id = ?1",
+                "SELECT history_revision, summary, summary_covered_message_id, summary_message_count
+                 FROM conversations WHERE id = ?1",
                 [id],
-                |row| Ok(SummarySnapshot { revision: row.get(0)?, text: row.get(1)?, boundary: row.get(2)? }),
+                |row| Ok(SummarySnapshot {
+                    revision: row.get(0)?, text: row.get(1)?, boundary: row.get(2)?, count: row.get(3)?
+                }),
             )?)
         })
     }
@@ -46,19 +51,23 @@ impl Database {
     pub fn image_token_costs(
         &self,
         conversation_id: &str,
+        ids: &[&str],
     ) -> AppResult<std::collections::HashMap<String, usize>> {
         self.with_conn(|conn| {
             let mut query = conn.prepare(
-                "SELECT m.id, SUM(MAX(256, LENGTH(i.value) * 3 / 4000))
+                "SELECT m.id, SUM(MAX(?2, LENGTH(CAST(i.value AS BLOB)) * ?3 / ?4))
                    FROM messages m, json_each(
                      CASE WHEN json_valid(m.images_json)
                           THEN CASE WHEN json_type(m.images_json) = 'array' THEN m.images_json ELSE '[]' END
                           ELSE '[]' END
                    ) i
-                  WHERE m.conversation_id = ?1 AND i.type = 'text'
+                  WHERE m.conversation_id = ?1 AND m.id IN (SELECT value FROM json_each(?5)) AND i.type = 'text'
                     AND i.value LIKE 'data:image/%' GROUP BY m.id",
             )?;
-            let rows = query.query_map([conversation_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let rows = query.query_map(
+                params![conversation_id, MIN_IMAGE_TOKENS, IMAGE_BASE64_SCALE, IMAGE_BASE64_BYTES_PER_TOKEN, serde_json::to_string(ids)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -94,7 +103,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(db.image_token_costs(&conversation.id).unwrap().is_empty());
+        assert!(db
+            .image_token_costs(&conversation.id, &[&id])
+            .unwrap()
+            .is_empty());
         assert!(!db
             .advance_summary(&conversation.id, &snapshot, "old summary", &id)
             .unwrap());

@@ -1455,11 +1455,13 @@ function MemorySection() {
 
 function DataTab() {
   const refreshConversations = useChat((s) => s.refreshConversations);
-  const startNewConversation = useChat((s) => s.newConversation);
+  const clearHistory = useChat((s) => s.clearHistory);
   const pushNotice = useUi((s) => s.pushNotice);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [busy, setBusy] = useState(false);
+  const clearing = useRef(false);
+  const [clearingHistory, setClearingHistory] = useState(false);
   const [exported, setExported] = useState<{
     path: string;
     bytes: number;
@@ -1560,14 +1562,23 @@ function DataTab() {
         <div className="danger-row">
           <button
             className="danger-button"
+            disabled={clearingHistory}
             onClick={async () => {
+              if (clearing.current) return;
               if (!window.confirm("清空全部会话历史？此操作不可撤销。")) return;
-              await api.clearAllHistory();
-              await startNewConversation();
-              await refreshConversations();
+              clearing.current = true;
+              setClearingHistory(true);
+              try {
+                await clearHistory();
+              } catch (error) {
+                pushNotice(`清空历史失败：${describeError(error)}`);
+              } finally {
+                clearing.current = false;
+                setClearingHistory(false);
+              }
             }}
           >
-            清空全部历史
+            {clearingHistory ? "正在清空历史…" : "清空全部历史"}
           </button>
           <button
             className="danger-button"

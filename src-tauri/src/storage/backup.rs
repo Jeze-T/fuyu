@@ -28,6 +28,8 @@ pub struct Backup {
     pub app: String,
     pub version: u32,
     pub exported_at: i64,
+    #[serde(default)]
+    pub consistent_snapshot: bool,
     pub conversations: Vec<BackupConversation>,
 }
 
@@ -88,6 +90,8 @@ pub struct BackupMessage {
     pub model_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
 }
 
 fn default_status() -> String {

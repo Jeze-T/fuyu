@@ -58,6 +58,7 @@ pub async fn adopt_answer(
         request_id,
         mode: TurnMode::Adopt,
         target_message_id: None,
+        latest_only: false,
         content: question.to_owned(),
         images: vec![],
         provider_id: provider_id.clone(),
@@ -78,6 +79,9 @@ pub async fn adopt_answer(
             Some(answer),
         )?,
     };
+    if accepted.target_changed {
+        return Err(AppError::invalid("已采纳的问答发生变化，请重新运行对比"));
+    }
     Ok(AdoptedTurn {
         user_message_id: accepted.user_message_id,
         assistant_message_id: accepted.assistant_message_id,

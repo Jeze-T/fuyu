@@ -284,6 +284,24 @@ const MIGRATIONS: &[Step] = &[
             UPDATE conversations SET history_revision = history_revision + 1 WHERE id = old.conversation_id;
         END;",
     ),
+    Step::Sql(
+        "CREATE TABLE IF NOT EXISTS reply_prompts (
+            assistant_message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            user_message_id TEXT
+        );
+        INSERT OR IGNORE INTO reply_prompts
+            SELECT a.assistant_message_id, a.user_message_id
+              FROM turn_admissions a JOIN messages r ON r.id = a.assistant_message_id
+             WHERE r.conversation_id = a.conversation_id AND r.role = 'assistant'
+             ORDER BY a.rowid DESC;
+        CREATE INDEX IF NOT EXISTS turn_admissions_by_conversation
+            ON turn_admissions(conversation_id);
+        DELETE FROM turn_admissions WHERE conversation_id NOT IN (SELECT id FROM conversations);
+        CREATE TRIGGER IF NOT EXISTS conversations_delete_admissions
+            AFTER DELETE ON conversations BEGIN
+                DELETE FROM turn_admissions WHERE conversation_id = old.id;
+            END;",
+    ),
 ];
 
 /// 当前代码期望的库版本。
@@ -350,10 +368,14 @@ impl Database {
 
     // ---------------------------------------------------------------- 会话
 
+    #[cfg(test)]
     pub fn list_conversations(&self, limit: i64) -> AppResult<Vec<Conversation>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT c.id, c.title, c.provider_id, c.model_key, c.system_prompt,
+        self.with_conn(|conn| Self::read_conversations(conn, limit))
+    }
+
+    fn read_conversations(conn: &Connection, limit: i64) -> AppResult<Vec<Conversation>> {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.title, c.provider_id, c.model_key, c.system_prompt,
                         c.pinned, c.created_at, c.updated_at,
                         (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
                         c.summary, c.summary_message_count, c.summary_covered_message_id,
@@ -361,14 +383,9 @@ impl Database {
                  FROM conversations c
                  ORDER BY c.pinned DESC, c.updated_at DESC
                  LIMIT ?1",
-            )?;
-            let rows = stmt.query_map([limit], map_conversation)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        )?;
+        let rows = stmt.query_map([limit], map_conversation)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_conversation(&self, id: &str) -> AppResult<Option<Conversation>> {
@@ -456,6 +473,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub fn create_conversation(
         &self,
         provider_id: &str,
@@ -529,20 +547,36 @@ impl Database {
 
     /// 删除会话。`messages` 上有 `ON DELETE CASCADE`，所以消息与 FTS 索引
     /// 会一起被清掉（FTS 靠 DELETE 触发器同步）。
+    #[cfg(test)]
     pub fn delete_conversation(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
-            Ok(())
-        })
+        self.delete_history(Some(id), &[]).map(|_| ())
     }
 
-    pub fn clear_all_history(&self) -> AppResult<()> {
+    pub fn delete_history(&self, id: Option<&str>, requests: &[String]) -> AppResult<Vec<String>> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM messages", [])?;
-            tx.execute("DELETE FROM conversations", [])?;
+            let mut accepted = Vec::new();
+            {
+                let mut lookup = tx.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM turn_admissions
+                      WHERE request_id = ?1 AND (?2 IS NULL OR conversation_id = ?2))",
+                )?;
+                for request in requests {
+                    if lookup
+                        .query_row(rusqlite::params![request, id], |row| row.get::<_, bool>(0))?
+                    {
+                        accepted.push(request.clone());
+                    }
+                }
+            }
+            if let Some(id) = id {
+                tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+            } else {
+                tx.execute("DELETE FROM conversations", [])?;
+                tx.execute("DELETE FROM turn_admissions", [])?;
+            }
             tx.commit()?;
-            Ok(())
+            Ok(accepted)
         })
     }
 
@@ -1079,15 +1113,17 @@ impl Database {
     /// 这里**不走** `list_messages`：那个为了省内存只给最近若干条消息加载图片
     /// （见 `IMAGE_HISTORY_LIMIT`），导出的必须是全部。
     pub fn export_backup(&self) -> AppResult<Backup> {
-        let conversations = self.list_conversations(i64::MAX)?;
         self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conversations = Self::read_conversations(&tx, i64::MAX)?;
             let mut out = Vec::with_capacity(conversations.len());
-            let mut stmt = conn.prepare(
-                "SELECT id, role, content, reasoning, status, error_json,
-                        input_tokens, output_tokens, images_json, created_at, provider_id, model_key, generation_kind
-                   FROM messages
-                  WHERE conversation_id = ?1
-                  ORDER BY created_at ASC, rowid ASC",
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.role, m.content, m.reasoning, m.status, m.error_json,
+                        m.input_tokens, m.output_tokens, m.images_json, m.created_at,
+                        m.provider_id, m.model_key, m.generation_kind, p.user_message_id
+                   FROM messages m LEFT JOIN reply_prompts p ON p.assistant_message_id = m.id
+                  WHERE m.conversation_id = ?1
+                  ORDER BY m.created_at ASC, m.rowid ASC",
             )?;
 
             for conv in conversations {
@@ -1106,6 +1142,7 @@ impl Database {
                         provider_id: row.get(10)?,
                         model_key: row.get(11)?,
                         generation_kind: row.get(12)?,
+                        reply_to_message_id: row.get(13)?,
                     })
                 })?;
 
@@ -1129,11 +1166,14 @@ impl Database {
                     messages,
                 });
             }
+            drop(stmt);
+            tx.commit()?;
 
             Ok(Backup {
                 app: crate::storage::backup::BACKUP_APP.to_string(),
                 version: crate::storage::backup::BACKUP_VERSION,
                 exported_at: now_ms(),
+                consistent_snapshot: true,
                 conversations: out,
             })
         })
@@ -1212,15 +1252,23 @@ impl Database {
                             m.generation_kind,
                         ],
                     )?;
+                    if m.role == "assistant" {
+                        tx.execute(
+                            "INSERT INTO reply_prompts(assistant_message_id, user_message_id) VALUES (?1, ?2)",
+                            rusqlite::params![m.id, m.reply_to_message_id],
+                        )?;
+                    }
                     report.messages += 1;
                 }
-                if let Some(boundary) = &conv.summary_covered_message_id {
+                if let Some(boundary) = conv.summary_covered_message_id.as_ref().filter(|_| backup.consistent_snapshot) {
                     tx.execute(
                         "UPDATE conversations SET summary = ?2, summary_covered_message_id = ?3,
                             summary_message_count = (SELECT COUNT(*) FROM messages m JOIN messages b ON b.id = ?3
                               WHERE m.conversation_id = ?1 AND (m.created_at,m.rowid) <= (b.created_at,b.rowid))
-                         WHERE id = ?1 AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)",
-                        rusqlite::params![conv.id, conv.summary, boundary],
+                         WHERE id = ?1 AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)
+                            AND ?4 = (SELECT COUNT(*) FROM messages m JOIN messages b ON b.id = ?3
+                              WHERE m.conversation_id = ?1 AND (m.created_at,m.rowid) <= (b.created_at,b.rowid))",
+                        rusqlite::params![conv.id, conv.summary, boundary, conv.summary_message_count],
                     )?;
                 }
                 report.imported += 1;
@@ -1231,23 +1279,6 @@ impl Database {
         })
     }
 
-    /// 只顶 `updated_at`，不动模型字段。
-    ///
-    /// 用户消息落库时用它：那时还不知道这一轮最终会用哪个模型，若顺手写入
-    /// 空字符串反而会把会话记住的模型冲掉。
-    ///
-    /// 助手消息走 [`Database::append_assistant_turn`] —— 那边把「插消息」和
-    /// 「顶时间」放在同一个事务里。
-    pub fn touch_conversation_only(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
-                rusqlite::params![id, now_ms()],
-            )?;
-            Ok(())
-        })
-    }
-
     // ---------------------------------------------------------------- 消息
 
     /// 落一条消息。返回新消息的 id。
@@ -1255,6 +1286,7 @@ impl Database {
     ///
     /// 参数确实偏多，但每一个都对应一列；硬凑成一个结构体只会让调用方
     /// 多写一层包装。无图时传 `&[]` 即可。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn insert_message(
         &self,
@@ -1303,24 +1335,18 @@ impl Database {
         }
 
         self.with_conn(|conn| {
-            // 手写占位符：rusqlite 的 `params_from_iter` 需要手动拼 `?1, ?2, …`。
-            let placeholders = (1..=ids.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, images_json FROM messages
-                  WHERE id IN ({placeholders}) AND images_json IS NOT NULL"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-                let id: String = row.get(0)?;
-                let raw: Option<String> = row.get(1)?;
-                Ok((id, raw))
+                  WHERE id IN (SELECT value FROM json_each(?1)) AND images_json IS NOT NULL",
+            )?;
+            let ids = serde_json::to_string(ids)?;
+            let rows = stmt.query_map([ids], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
                 let (id, raw) = row?;
-                let images = raw.as_deref().and_then(decode_images).unwrap_or_default();
+                let images = decode_images(&raw)
+                    .ok_or_else(|| AppError::db("无法读取一条消息的图片附件"))?;
                 if !images.is_empty() {
                     out.insert(id, images);
                 }
@@ -1425,32 +1451,6 @@ impl Database {
             tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
             tx.commit()?;
             Ok(())
-        })
-    }
-
-    /// 取某条消息之前（不含）的历史，用于「编辑后重跑」。
-    pub fn messages_before(
-        &self,
-        conversation_id: &str,
-        message_id: &str,
-    ) -> AppResult<Vec<StoredMessage>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, role, content, reasoning, provider_id,
-                        model_key, input_tokens, output_tokens, created_at, status, error_json,
-                        images_json
-                   FROM messages
-                  WHERE conversation_id = ?1
-                    AND rowid < (SELECT rowid FROM messages WHERE id = ?2)
-                  ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let rows =
-                stmt.query_map(rusqlite::params![conversation_id, message_id], map_message)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
         })
     }
 
@@ -1694,6 +1694,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("chat.db");
         (Database::open(&path).unwrap(), dir)
+    }
+
+    #[test]
+    fn retrieving_attachments_works_beyond_the_sqlite_variable_limit() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let conversation = db.create_conversation("p", "m", None).unwrap();
+        let image = "data:image/png;base64,AAAA".to_owned();
+        let id = db
+            .insert_message(
+                &conversation.id,
+                "user",
+                "question",
+                std::slice::from_ref(&image),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut ids: Vec<String> = (0..32_766).map(|i| format!("old-{i}")).collect();
+        ids.push(id.clone());
+        assert_eq!(
+            db.images_for_ids(&ids).unwrap().remove(&id),
+            Some(vec![image])
+        );
     }
 
     #[test]
@@ -2823,59 +2849,6 @@ mod tests {
             MessageStatus::Cancelled
         );
         assert_eq!(MessageStatus::from_db("error"), MessageStatus::Error);
-    }
-
-    #[test]
-    fn messages_before_excludes_the_message_itself() {
-        let (db, dir) = temp_db();
-        let conv = db.create_conversation("p", "m", None).unwrap();
-        let first = db
-            .insert_message(
-                &conv.id,
-                "user",
-                "第一问",
-                &[],
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        db.insert_message(
-            &conv.id,
-            "assistant",
-            "第一答",
-            &[],
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let third = db
-            .insert_message(
-                &conv.id,
-                "user",
-                "第二问",
-                &[],
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-
-        let before = db.messages_before(&conv.id, &third).unwrap();
-        assert_eq!(before.len(), 2, "只取该消息之前的历史");
-        assert_eq!(before[0].id, first);
-
-        let nothing = db.messages_before(&conv.id, &first).unwrap();
-        assert!(nothing.is_empty(), "第一条消息之前没有历史");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

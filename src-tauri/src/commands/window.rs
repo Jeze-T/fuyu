@@ -27,12 +27,7 @@ pub fn hide_window(app: AppHandle) {
 
 #[tauri::command]
 pub fn hide_window_on_blur(app: AppHandle) {
-    if let Some(window) = manager::main_window(&app) {
-        if manager::should_hide_on_blur(&window) {
-            manager::save_position(&window);
-            manager::hide_with_animation(&window, HideReason::Blur);
-        }
-    }
+    manager::hide_main_on_blur(&app);
 }
 
 /// 前端退场动画播完后调用，取消兜底强制隐藏。

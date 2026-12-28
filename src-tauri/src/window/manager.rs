@@ -2,15 +2,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, Wry};
 
 use crate::storage::config::{AppConfig, ConfigStore};
-
-/// 悬浮模式下的窗口尺寸：一条输入栏 + 几行回答。
-pub const FLOATING_WIDTH: f64 = 480.0;
-pub const FLOATING_HEIGHT: f64 = 440.0;
 
 /// 等前端播完退场动画的上限。
 ///
@@ -26,6 +22,7 @@ pub enum HideReason {
 
 static NEXT_HIDE_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING_HIDE: Mutex<Option<(u64, HideReason)>> = Mutex::new(None);
+static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
     app.get_webview_window("main")
@@ -36,6 +33,7 @@ pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
 /// 动画完全由前端用 `transform` / `opacity` 驱动，后端**不**参与逐帧移动：
 /// 每一帧都调 `set_position` 会走系统窗口管理器，抖动且昂贵。
 pub fn show_and_focus(window: &WebviewWindow) {
+    *LAST_SHOW.lock().unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
     *PENDING_HIDE
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
@@ -94,8 +92,7 @@ pub fn hide_with_animation(window: &WebviewWindow, reason: HideReason) {
         let mut pending = PENDING_HIDE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if matches!(reason, HideReason::Blur) && matches!(*pending, Some((_, HideReason::Explicit)))
-        {
+        if matches!(reason, HideReason::Blur) && pending.is_some() {
             return;
         }
         *pending = Some((id, reason));
@@ -120,6 +117,22 @@ pub fn should_hide_on_blur(window: &WebviewWindow) -> bool {
             .app_handle()
             .state::<ConfigStore>()
             .read(|cfg| cfg.hide_on_blur && !cfg.always_on_top)
+}
+
+pub fn hide_main_on_blur(app: &tauri::AppHandle) {
+    if LAST_SHOW
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some_and(|shown| shown.elapsed() < Duration::from_millis(700))
+    {
+        return;
+    }
+    if let Some(window) = main_window(app) {
+        if window.is_visible().unwrap_or(false) && should_hide_on_blur(&window) {
+            save_position(&window);
+            hide_with_animation(&window, HideReason::Blur);
+        }
+    }
 }
 
 pub fn finish_hide(window: &WebviewWindow, id: u64) {
@@ -152,7 +165,17 @@ pub fn apply_mode(window: &WebviewWindow, expanded: bool, cfg: &AppConfig) -> ta
     let (width, height) = if expanded {
         (cfg.expanded_width as f64, cfg.expanded_height as f64)
     } else {
-        (FLOATING_WIDTH, FLOATING_HEIGHT)
+        let Some(initial) = window
+            .app_handle()
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|item| item.label == window.label())
+        else {
+            return Ok(());
+        };
+        (initial.width, initial.height)
     };
     window.set_size(LogicalSize::new(width, height))?;
 

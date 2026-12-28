@@ -37,13 +37,14 @@ import "./styles/personal.css";
  * 「透明但仍然置顶」的窗口：用户点了图标，看到的是一片空白，
  * 既没有界面也没有报错，只能去猜。
  */
+let starting = true;
 window.addEventListener("error", (event) => {
   // 只处理真正的 JS 异常；图片之类资源 404 不该弹这个面板。
-  if (!event.error) return;
+  if (!starting || !event.error) return;
   showBootFailure(event.error);
 });
 window.addEventListener("unhandledrejection", (event) => {
-  showBootFailure(event.reason);
+  if (starting) showBootFailure(event.reason);
 });
 
 /** 入场动画时长，与 CSS 里的 transition 保持一致。 */
@@ -240,6 +241,8 @@ async function start() {
     await boot();
   } catch (e) {
     showBootFailure(e);
+  } finally {
+    starting = false;
   }
 }
 

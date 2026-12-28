@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ pub struct AppState {
     pub settings_gate: Mutex<()>,
     /// 每个在跑的生成任务一个取消令牌，键是 `request_id`。
     /// `chat_cancel` 只是把对应令牌 flip 一下，流循环自己会退出。
-    cancellations: Arc<Mutex<HashMap<String, TaskCancellation>>>,
+    cancellations: Arc<Mutex<Cancellations>>,
     /// 等待审批的工具调用，键 `request_id:call_id`。
     /// `chat_approve_tool` 通过这个表找到对应的 `oneshot` 并把它唤醒。
     pub tool_approvals: PendingToolApprovals,
@@ -71,7 +71,7 @@ impl AppState {
             http: Mutex::new(build_http_client(None, true)),
             scheduler: crate::generation::Scheduler::default(),
             settings_gate: Mutex::new(()),
-            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            cancellations: Arc::new(Mutex::new(Cancellations::default())),
             tool_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_tool_approvals: Arc::new(Mutex::new(HashSet::new())),
             logs: crate::diagnostics::LogBuffer::new(),
@@ -104,10 +104,25 @@ impl AppState {
         background: bool,
     ) -> crate::errors::AppResult<TaskRegistration> {
         let mut map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(request_id) {
+        if map.tasks.contains_key(request_id) {
             return Err(crate::errors::AppError::invalid("请求 ID 正在执行"));
         }
-        map.insert(
+        let now = Instant::now();
+        if map
+            .early_stops
+            .get(request_id)
+            .is_some_and(|stop| stop.until > now && stop.discard)
+        {
+            return Err(crate::errors::AppError::invalid("提交对应的历史已清空"));
+        }
+        if map
+            .early_stops
+            .remove(request_id)
+            .is_some_and(|stop| stop.until > now)
+        {
+            token.cancel();
+        }
+        map.tasks.insert(
             request_id.to_owned(),
             TaskCancellation {
                 token: token.clone(),
@@ -128,17 +143,49 @@ impl AppState {
         self.cancellations
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .tasks
             .get(request_id)
             .map(|task| if task.running { "running" } else { "queued" })
     }
 
-    pub fn cancel(&self, request_id: &str) -> bool {
-        let map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(task) = map.get(request_id) {
+    pub fn cancel(&self, request_id: &str, pending_start: bool) -> bool {
+        let mut map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = map.tasks.get(request_id) {
             task.token.cancel();
+            true
+        } else if pending_start && !request_id.is_empty() && request_id.len() <= 128 {
+            let now = Instant::now();
+            map.early_stops.retain(|_, stop| stop.until > now);
+            if map.early_stops.len() >= 1024 {
+                return false;
+            }
+            map.early_stops
+                .entry(request_id.to_owned())
+                .or_insert(PendingStop {
+                    until: now + Duration::from_secs(300),
+                    discard: false,
+                });
             true
         } else {
             false
+        }
+    }
+
+    /// Called while holding the history write gate, after the deletion commits.
+    pub fn discard_pending_starts(&self, requests: &[String]) {
+        let mut map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.early_stops.retain(|_, stop| stop.until > now);
+        for request in requests {
+            if !request.is_empty() && request.len() <= 128 {
+                map.early_stops.insert(
+                    request.clone(),
+                    PendingStop {
+                        until: now + Duration::from_secs(300),
+                        discard: true,
+                    },
+                );
+            }
         }
     }
 
@@ -148,7 +195,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut cancelling = false;
-        for task in map.values() {
+        for task in map.tasks.values() {
             if task.background && task.conversation_id.as_deref() == Some(id) {
                 task.token.cancel();
                 cancelling = true;
@@ -162,14 +209,14 @@ impl AppState {
             .cancellations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for task in map.values() {
+        for task in map.tasks.values() {
             task.token.cancel();
         }
     }
 
     pub fn cancel_conversation_tasks(&self, id: Option<&str>) {
         let map = self.cancellations.lock().unwrap_or_else(|e| e.into_inner());
-        for task in map.values() {
+        for task in map.tasks.values() {
             if task
                 .conversation_id
                 .as_deref()
@@ -179,6 +226,17 @@ impl AppState {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct Cancellations {
+    tasks: HashMap<String, TaskCancellation>,
+    early_stops: HashMap<String, PendingStop>,
+}
+
+struct PendingStop {
+    until: Instant,
+    discard: bool,
 }
 
 struct TaskCancellation {
@@ -191,7 +249,7 @@ struct TaskCancellation {
 pub struct TaskRegistration {
     pub token: CancellationToken,
     id: String,
-    entries: Arc<Mutex<HashMap<String, TaskCancellation>>>,
+    entries: Arc<Mutex<Cancellations>>,
 }
 
 impl TaskRegistration {
@@ -200,6 +258,7 @@ impl TaskRegistration {
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .tasks
             .get_mut(&self.id)
         {
             task.running = true;
@@ -212,6 +271,7 @@ impl Drop for TaskRegistration {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .tasks
             .remove(&self.id);
     }
 }

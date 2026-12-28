@@ -16,7 +16,6 @@ use crate::models::chat::{Conversation, MessageHit, StoredMessage};
 use crate::state::AppState;
 use crate::storage::config::ConfigStore;
 use crate::storage::database::{ConversationCursor, Database, TurnTarget};
-use crate::storage::new_id;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,16 +71,6 @@ pub async fn get_conversation_metadata(
 ) -> AppResult<Conversation> {
     db.get_conversation(&id)?
         .ok_or_else(|| AppError::invalid("会话不存在"))
-}
-
-#[tauri::command]
-pub async fn create_conversation(
-    db: State<'_, Database>,
-    provider_id: String,
-    model_key: String,
-    title: Option<String>,
-) -> AppResult<Conversation> {
-    db.create_conversation(&provider_id, &model_key, title.as_deref())
 }
 
 #[tauri::command]
@@ -143,24 +132,32 @@ pub async fn delete_conversation(
     db: State<'_, Database>,
     state: State<'_, AppState>,
     id: String,
-) -> AppResult<()> {
+    pending_requests: Option<Vec<String>>,
+) -> AppResult<Vec<String>> {
     let _access = state
         .scheduler
         .write_after_cancel(Some(&id), || state.cancel_conversation_tasks(Some(&id)))
         .await?;
-    db.delete_conversation(&id)
+    let requests = pending_requests.as_deref().unwrap_or_default();
+    let accepted = db.delete_history(Some(&id), requests)?;
+    state.discard_pending_starts(requests);
+    Ok(accepted)
 }
 
 #[tauri::command]
 pub async fn clear_all_history(
     db: State<'_, Database>,
     state: State<'_, AppState>,
-) -> AppResult<()> {
+    pending_requests: Option<Vec<String>>,
+) -> AppResult<Vec<String>> {
     let _access = state
         .scheduler
         .write_after_cancel(None, || state.cancel_conversation_tasks(None))
         .await?;
-    db.clear_all_history()
+    let requests = pending_requests.as_deref().unwrap_or_default();
+    let accepted = db.delete_history(None, requests)?;
+    state.discard_pending_starts(requests);
+    Ok(accepted)
 }
 
 /// 单条消息最多几张图。
@@ -213,46 +210,6 @@ pub fn validate_images(images: &[String]) -> AppResult<()> {
         }
     }
     Ok(())
-}
-
-/// 落一条用户消息，返回它的 id。
-///
-/// 用户消息由前端**先**落库、再调 `chat_send`，这样即使网络请求失败，
-/// 用户说的话也不会丢。图片也一样：先落库，之后 `chat_send` 只回传消息 id，
-/// 由后端从库里取出图片 —— 免得每次提问都在 IPC 上搬几 MB 的 base64。
-#[tauri::command]
-pub async fn save_user_message(
-    db: State<'_, Database>,
-    state: State<'_, AppState>,
-    conversation_id: String,
-    content: String,
-    images: Option<Vec<String>>,
-) -> AppResult<String> {
-    let _access = state.scheduler.write(&conversation_id)?;
-    let images = images.unwrap_or_default();
-    validate_images(&images)?;
-
-    // 只发图片、不写字是合法的（「这张图里是什么？」的直接形态）。
-    if content.trim().is_empty() && images.is_empty() {
-        return Err(AppError::invalid("消息内容为空"));
-    }
-
-    let id = db.insert_message(
-        &conversation_id,
-        "user",
-        &content,
-        &images,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    // 让会话冒到列表顶部。失败不影响消息本身，只记日志。
-    if let Err(e) = db.touch_conversation_only(&conversation_id) {
-        eprintln!("更新会话时间失败：{e}");
-    }
-    Ok(id)
 }
 
 #[tauri::command]
@@ -342,16 +299,6 @@ pub async fn delete_message(
     db.delete_message(&id)
 }
 
-/// 「编辑后重跑」：取该消息之前的历史，供前端重新发起请求。
-#[tauri::command]
-pub async fn messages_before(
-    db: State<'_, Database>,
-    conversation_id: String,
-    message_id: String,
-) -> AppResult<Vec<StoredMessage>> {
-    db.messages_before(&conversation_id, &message_id)
-}
-
 #[tauri::command]
 pub async fn search_messages(
     db: State<'_, Database>,
@@ -368,12 +315,4 @@ pub async fn token_totals(db: State<'_, Database>) -> AppResult<UsageTotals> {
         input_tokens,
         output_tokens,
     })
-}
-
-/// 生成一个新的会话 id（前端「新对话」时先占位用）。
-///
-/// 纯计算、无 IO，保持同步 —— 省掉一次运行时调度。
-#[tauri::command]
-pub fn new_conversation_id() -> String {
-    new_id("conv_")
 }

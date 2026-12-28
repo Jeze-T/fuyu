@@ -267,7 +267,7 @@ fn launch_chat(
     app: AppHandle,
     state: &AppState,
     db: &Database,
-    mut prepared: PreparedChat,
+    prepared: PreparedChat,
     registration: crate::state::TaskRegistration,
     request_id: String,
     turn: Option<AcceptedTurn>,
@@ -289,16 +289,12 @@ fn launch_chat(
     tauri::async_runtime::spawn(async move {
         let token = registration.token.clone();
         let slot = slot.start(&token).await;
-        let startup = if slot.is_none() {
-            Err(AppError::new(code::CANCELLED, "已取消排队任务"))
-        } else if let Some(turn) = &turn {
-            db.turn_context(turn, false)
-                .map(|messages| prepared.request.messages = messages)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = startup {
-            let error = finalize_start_failure(&db, turn.as_ref(), error);
+        if slot.is_none() {
+            let error = finalize_start_failure(
+                &db,
+                turn.as_ref(),
+                AppError::new(code::CANCELLED, "已取消排队任务"),
+            );
             drop(access);
             drop(registration);
             emitter.emit(terminal_event(&request_id, Err(error)));
@@ -349,15 +345,26 @@ pub(super) fn finalize_start_failure(
             error: (!cancelled).then_some(&error),
         },
     );
-    result.err().unwrap_or(error)
+    result.err().map(history_write_failure).unwrap_or(error)
 }
 
+pub(super) fn history_write_failure(error: AppError) -> AppError {
+    AppError::new(
+        "history_write_failed",
+        format!("保存回答失败：{}", error.message),
+    )
+    .retryable(true)
+}
 /// 取消一次正在跑的生成。
 ///
-/// 返回 `true` 表示确实找到并取消了一个任务；`false` 表示它已经结束了。
+/// 提交仍在跨 IPC 时，记录针对该请求的取消意图。
 #[tauri::command]
-pub fn chat_cancel(state: State<'_, AppState>, request_id: String) -> bool {
-    state.cancel(&request_id)
+pub fn chat_cancel(
+    state: State<'_, AppState>,
+    request_id: String,
+    pending_start: Option<bool>,
+) -> bool {
+    state.cancel(&request_id, pending_start.unwrap_or(false))
 }
 
 /// 一次审批最终生效的作用域。
@@ -507,7 +514,7 @@ async fn run_stream(
             overhead,
             logs: &logs,
         };
-        context.fit(turn, &request.messages).await
+        context.fit(turn, false).await
     } else if overhead
         + request
             .messages
@@ -811,7 +818,7 @@ async fn run_stream(
                     .filter(|error| error.code != code::CANCELLED),
             },
         ) {
-            terminal_error = Some(error);
+            terminal_error = Some(history_write_failure(error));
         }
     }
 
@@ -1212,32 +1219,26 @@ fn validate_messages(messages: &[ChatMessage]) -> AppResult<()> {
 /// base64 走一遍 IPC，几十 MB 的负载就白搬了。这里一次 `IN (...)` 查询补全，
 /// 顺带避免了 N+1。
 ///
-/// 查询失败**不**让整轮对话失败 —— 最坏的结果是这一轮模型看不到图，
-/// 比直接报错好。
-fn attach_images(db: &Database, messages: &mut [ChatMessage]) {
+/// 如果附件读取失败，保留本轮并显示错误，避免向模型提交残缺请求。
+fn attach_images(db: &Database, messages: &mut [ChatMessage]) -> AppResult<()> {
     let ids: Vec<String> = messages
         .iter()
         .filter(|m| m.images.is_none())
         .filter_map(|m| m.id.clone())
         .collect();
-    if ids.is_empty() {
-        return;
-    }
-
-    let Ok(stored) = db.images_for_ids(&ids) else {
-        return;
-    };
+    let mut stored = db.images_for_ids(&ids)?;
 
     for message in messages.iter_mut() {
         if message.images.is_some() {
             continue;
         }
         if let Some(id) = &message.id {
-            if let Some(images) = stored.get(id) {
-                message.images = Some(images.clone());
+            if let Some(images) = stored.remove(id) {
+                message.images = Some(images);
             }
         }
     }
+    Ok(())
 }
 
 /// 技能是否允许某项**能力**。

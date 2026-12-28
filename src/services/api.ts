@@ -158,8 +158,8 @@ export const api = {
     invoke<UpdateCheck>("check_update", { force }),
   /** 用系统默认浏览器打开发布页。 */
   openUpdatePage: (url: string) => invoke<void>("open_update_page", { url }),
-  chatCancel: (requestId: string) =>
-    invoke<boolean>("chat_cancel", { requestId }),
+  chatCancel: (requestId: string, pendingStart?: boolean) =>
+    invoke<boolean>("chat_cancel", { requestId, pendingStart }),
   /**
    * 把一问多答里选中的那一问一答写进会话。
    *
@@ -281,16 +281,6 @@ export const api = {
     invoke<ConversationDetail>("get_conversation", { id, anchor: anchor ?? null, before: before ?? null }),
   getConversationMetadata: (id: string) =>
     invoke<Conversation>("get_conversation_metadata", { id }),
-  createConversation: (
-    providerId: string,
-    modelKey: string,
-    title?: string | null,
-  ) =>
-    invoke<Conversation>("create_conversation", {
-      providerId,
-      modelKey,
-      title: title ?? null,
-    }),
   renameConversation: (id: string, title: string) =>
     invoke<void>("rename_conversation", { id, title }),
   setConversationPinned: (id: string, pinned: boolean) =>
@@ -299,17 +289,14 @@ export const api = {
     invoke<void>("set_conversation_model", { id, providerId, modelKey }),
   setConversationRole: (id: string, roleId: string | null) =>
     invoke<void>("set_conversation_role", { id, roleId }),
-  deleteConversation: (id: string) =>
-    invoke<void>("delete_conversation", { id }),
-  clearAllHistory: () => invoke<void>("clear_all_history"),
-  saveUserMessage: (conversationId: string, content: string, images: string[] = []) =>
-    invoke<string>("save_user_message", { conversationId, content, images }),
+  deleteConversation: (id: string, pendingRequests: string[] = []) =>
+    invoke<string[]>("delete_conversation", { id, pendingRequests }),
+  clearAllHistory: (pendingRequests: string[] = []) =>
+    invoke<string[]>("clear_all_history", { pendingRequests }),
   savePreviewImage: (bytes: Uint8Array) => invoke<string>("save_preview_image", bytes),
   updateMessage: (id: string, content: string) =>
     invoke<void>("update_message", { id, content }),
   deleteMessage: (id: string) => invoke<void>("delete_message", { id }),
-  messagesBefore: (conversationId: string, messageId: string) =>
-    invoke<StoredMessage[]>("messages_before", { conversationId, messageId }),
   searchMessages: (query: string, limit?: number) =>
     invoke<MessageHit[]>("search_messages", { query, limit: limit ?? null }),
   tokenTotals: () =>

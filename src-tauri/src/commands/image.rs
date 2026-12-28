@@ -236,18 +236,20 @@ pub(super) fn submit_image(
             Err(cancellation())
         };
         let result = match result {
-            Ok(image) => db.finalize_turn(
-                &turn,
-                AdmittedOutput {
-                    content: &format!("🎨 已按「{}」生成图片", image.prompt),
-                    reasoning: None,
-                    images: &[image.data_url],
-                    input_tokens: None,
-                    output_tokens: None,
-                    status: MessageStatus::Ok,
-                    error: None,
-                },
-            ),
+            Ok(image) => db
+                .finalize_turn(
+                    &turn,
+                    AdmittedOutput {
+                        content: &format!("🎨 已按「{}」生成图片", image.prompt),
+                        reasoning: None,
+                        images: &[image.data_url],
+                        input_tokens: None,
+                        output_tokens: None,
+                        status: MessageStatus::Ok,
+                        error: None,
+                    },
+                )
+                .map_err(super::chat::history_write_failure),
             Err(error) => Err(finalize_start_failure(&db, Some(&turn), error)),
         };
         drop(access);

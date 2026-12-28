@@ -65,7 +65,9 @@ fn is_wide(ch: char) -> bool {
 ///
 /// 任何视觉模型处理一张图都至少要几十上百 token（OpenAI 把每张图切成
 /// 512px 的 tile，每个 tile 有固定开销），所以小图不能按字节数算成个位数。
-const MIN_IMAGE_TOKENS: usize = 256;
+pub(crate) const MIN_IMAGE_TOKENS: usize = 256;
+pub(crate) const IMAGE_BASE64_SCALE: usize = 3;
+pub(crate) const IMAGE_BASE64_BYTES_PER_TOKEN: usize = 4000;
 
 /// 估算一张图片（data URL）的 token 数。
 ///
@@ -80,8 +82,8 @@ const MIN_IMAGE_TOKENS: usize = 256;
 fn estimate_image_tokens(data_url: &str) -> usize {
     // base64 每 4 个字符对应 3 字节；这里直接用整个 data URL 的长度，
     // 多算了 `data:image/png;base64,` 那二十来个字符，方向上是高估。
-    let bytes = data_url.len().saturating_mul(3) / 4;
-    (bytes / 1000).max(MIN_IMAGE_TOKENS)
+    (data_url.len().saturating_mul(IMAGE_BASE64_SCALE) / IMAGE_BASE64_BYTES_PER_TOKEN)
+        .max(MIN_IMAGE_TOKENS)
 }
 
 pub fn estimate_message_tokens(message: &ChatMessage) -> usize {

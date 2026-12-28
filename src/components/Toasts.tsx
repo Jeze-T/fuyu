@@ -22,7 +22,7 @@ import { useUi } from "../stores/ui";
  */
 export function Toasts() {
   const captureError = useUi((s) => s.captureError);
-  const chatError = useChat((s) => s.error);
+  const chatError = useChat((s) => s.conversationErrors[s.activeId ?? s.draftId] ?? s.error);
   const clearChatError = useChat((s) => s.clearError);
   const configError = useConfig((s) => s.error);
   const clearConfigError = useConfig((s) => s.clearError);

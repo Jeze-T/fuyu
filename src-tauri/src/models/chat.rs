@@ -113,6 +113,8 @@ pub struct ChatSubmitRequest {
     pub mode: TurnMode,
     pub target_message_id: Option<String>,
     #[serde(default)]
+    pub latest_only: bool,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub images: Vec<String>,

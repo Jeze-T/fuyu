@@ -6,10 +6,12 @@ import { useUi } from "../stores/ui";
 export function ModelPicker() {
   const state = useProviders((s) => s.state);
   const selectModel = useChat((s) => s.selectModel);
+  const saving = useChat((s) => s.activeId ? s.savingModel[s.activeId] : undefined);
+  const admissionTarget = useChat((s) => s.admissionTarget(s.activeId ?? s.draftId));
   const saved = useChat((s) => s.activeId
     ? currentConversation(s)
     : s.draftModel);
-  const target = saved ?? currentTarget();
+  const target = admissionTarget ?? saving ?? saved ?? currentTarget();
   const pushNotice = useUi((s) => s.pushNotice);
 
   if (!state || state.providers.length === 0) {
@@ -21,10 +23,11 @@ export function ModelPicker() {
   const model = models.find((entry) => entry.key === target?.modelKey);
 
   return (
-    <div className="model-picker">
+    <div className="model-picker" title={admissionTarget ? "请先确认上一条提交" : undefined}>
       <select
         value={provider?.id ?? ""}
         aria-label="服务商"
+        disabled={Boolean(saving || admissionTarget)}
         onChange={(e) => {
           const next = state.providers.find((p) => p.id === e.target.value);
           if (!next) return;
@@ -51,6 +54,7 @@ export function ModelPicker() {
       <select
         value={model?.key ?? ""}
         aria-label="模型"
+        disabled={Boolean(saving || admissionTarget)}
         onChange={(e) => provider && void selectModel(provider.id, e.target.value)}
       >
         {!model ? <option value="">选择模型</option> : null}
