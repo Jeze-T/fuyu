@@ -136,6 +136,10 @@ export const useChat = create<ChatStore>((set, get) => {
   const operationError = (id: string, error: unknown) => set((state) => ({
     conversationErrors: { ...state.conversationErrors, [id]: describeError(error) },
   }));
+  const requestError = (requestId: string, error: unknown) => {
+    const route = get().routes[requestId];
+    if (route) operationError(route.conversationId, error);
+  };
   const projectReply = (row: UiMessage) => {
     const unsaved = unsavedReplies.get(row.id)?.message;
     return unsaved ? { ...unsaved, createdAt: row.createdAt, generationKind: row.generationKind } : row;
@@ -277,6 +281,9 @@ export const useChat = create<ChatStore>((set, get) => {
         return false;
       }
     }
+    if (!standalone && request.mode === "send" && get().routes[request.requestId]) {
+      useDrafts.getState().finishSubmission(id, true);
+    }
     uncertain.delete(id);
     submissions.delete(request.requestId);
     if (!get().routes[request.requestId]) return true;
@@ -289,7 +296,8 @@ export const useChat = create<ChatStore>((set, get) => {
     }
 
     const turn = accepted;
-    const reveal = standalone ? view === selectedView : destination() === id;
+    const restoredDraft = request.newConversationId === id && !get().activeId && get().draftId === id;
+    const reveal = standalone ? view === selectedView : destination() === id && (view === selectedView || restoredDraft);
     const newMessage = request.mode === "send" || request.mode === "image";
     const jumpToLatest = reveal && get().historyAnchor && (newMessage || request.mode === "editAndResend");
     unsavedReplies.delete(turn.assistantMessageId);
@@ -315,7 +323,7 @@ export const useChat = create<ChatStore>((set, get) => {
         : {}),
     }));
     if (pending.cancelRequested && !pending.terminal) {
-      void api.chatCancel(request.requestId).catch((error) => operationError(id, error));
+      void api.chatCancel(request.requestId).catch((error) => requestError(request.requestId, error));
     }
     if (pending.terminal) get().handleEvent(pending.terminal);
     else if (recovered) {
@@ -331,7 +339,7 @@ export const useChat = create<ChatStore>((set, get) => {
       } catch {
         // The event bridge still owns live delivery when the status lookup fails.
       }
-    } else if (get().activeId === id) void get().reloadConversation(id);
+    } else if (get().activeId === id && (reveal || !get().historyAnchor)) void get().reloadConversation(id);
     void get().refreshConversations();
     return true;
   };
@@ -566,10 +574,18 @@ export const useChat = create<ChatStore>((set, get) => {
       const pending = pendingRequests();
       try {
         const accepted = new Set(await api.clearAllHistory([...pending.values()]));
-        const ids = new Set([...get().conversations.map(({ id }) => id), ...pending.keys()]);
-        if (get().activeId) ids.add(get().activeId!);
+        const { activeId, draftId, parkedDrafts, conversations, live } = get();
+        const drafts = useDrafts.getState();
+        const unsubmitted = new Set([draftId, ...Object.keys(parkedDrafts)]);
+        const historicalDrafts = [...Object.keys(drafts.conversations), ...Object.keys(drafts.submissions)]
+          .filter((id) => !unsubmitted.has(id));
+        const ids = new Set([
+          ...conversations.map(({ id }) => id), ...pending.keys(), ...Object.keys(live), ...historicalDrafts,
+          ...Array.from(unsavedReplies.values(), ({ conversationId }) => conversationId),
+        ]);
+        if (activeId) ids.add(activeId);
         for (const id of ids) removeConversation(id, accepted.has(pending.get(id) ?? ""));
-        await get().newConversation();
+        if (activeId || pending.has(draftId)) await get().newConversation();
         await get().refreshConversations();
       } finally {
         clearingHistory = false;
@@ -581,13 +597,16 @@ export const useChat = create<ChatStore>((set, get) => {
       if (!current) return;
       try {
         await api.deleteMessage(id);
+        unsavedReplies.delete(id);
+        set((state) => state.live[current]?.id === id ? { live: exclude(state.live, current) } : {});
         if (get().activeId === current) {
+          view += 1;
           set((state) => ({
             messages: state.messages.filter((message) => message.id !== id),
             historyTail: state.historyTail.filter((message) => message.id !== id),
+            loadingOlder: false,
             ...(state.historyAnchor === id ? { historyAnchor: null, historyTail: [], highlightMessageId: null } : {}),
           }));
-          unsavedReplies.delete(id);
         }
         await get().reloadConversation(current);
         await get().refreshConversations();
@@ -604,9 +623,12 @@ export const useChat = create<ChatStore>((set, get) => {
 
     send: async (content, images = [], skillId = null) => {
       const id = destination();
+      const draft = useDrafts.getState().submissions[id];
       const accepted = Boolean(content.trim() || images.length) &&
         await admit({ mode: "send", content: content.trim(), images, skillId });
-      if (accepted || !uncertain.has(id)) useDrafts.getState().finishSubmission(id, accepted);
+      if (!accepted && !busy(id) && !uncertain.has(id) && useDrafts.getState().submissions[id] === draft) {
+        useDrafts.getState().finishSubmission(id, false);
+      }
       return accepted;
     },
 
@@ -649,7 +671,7 @@ export const useChat = create<ChatStore>((set, get) => {
         if (pending) await api.chatCancel(entry[0], true);
         else await api.chatCancel(entry[0]);
       } catch (error) {
-        operationError(entry[1].conversationId, error);
+        requestError(entry[0], error);
       }
     },
 
@@ -663,13 +685,13 @@ export const useChat = create<ChatStore>((set, get) => {
       set((state) => ({ pendingApprovals: state.pendingApprovals.filter((item) => !matches(item)) }));
       try {
         if (!await api.chatApproveTool(requestId, callId, approved, remember)) {
-          operationError(owner, "这次审批已经失效，请重新发起。");
+          requestError(requestId, "这次审批已经失效，请重新发起。");
         }
       } catch (error) {
         if (removed && get().routes[requestId]) {
           set((state) => ({ pendingApprovals: [...state.pendingApprovals, removed] }));
         }
-        operationError(owner, error);
+        requestError(requestId, error);
       }
     },
 

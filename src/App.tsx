@@ -8,7 +8,6 @@ import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { Toasts } from "./components/Toasts";
 import { api } from "./services/api";
-import { useConfig } from "./stores/config";
 import { useUi } from "./stores/ui";
 
 export default function App() {
@@ -16,36 +15,11 @@ export default function App() {
   const sidebarHidden = useUi((s) => s.sidebarHidden);
   const settingsOpen = useUi((s) => s.settingsOpen);
   const phase = useUi((s) => s.phase);
-  const hideOnBlur = useConfig((s) => s.config?.hideOnBlur ?? true);
-  const configLoaded = useConfig((s) => s.loaded);
 
   // 动画阶段写到 <html> 上，CSS 只认 data-phase，不再关心 React 状态。
   useEffect(() => {
     document.documentElement.dataset.phase = phase;
   }, [phase]);
-
-  // 主窗口所有页面使用同一份失焦策略。
-  useEffect(() => {
-    if (!configLoaded || !hideOnBlur) return;
-
-    let timer = 0;
-    const onBlur = () => {
-      if (Date.now() < useUi.getState().blurGuardUntil) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        if (!document.hasFocus()) void api.hideWindowOnBlur();
-      }, 180);
-    };
-    const onFocus = () => window.clearTimeout(timer);
-
-    window.addEventListener("blur", onBlur);
-    window.addEventListener("focus", onFocus);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("blur", onBlur);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [hideOnBlur, configLoaded]);
 
   // Esc 收起设置面板 / 悬浮窗。
   useEffect(() => {

@@ -47,8 +47,6 @@ window.addEventListener("unhandledrejection", (event) => {
   if (starting) showBootFailure(event.reason);
 });
 
-/** 入场动画时长，与 CSS 里的 transition 保持一致。 */
-const ENTER_MS = 380;
 /** 退场动画时长。 */
 const LEAVE_MS = 200;
 
@@ -76,7 +74,6 @@ function playEnter() {
   window.requestAnimationFrame(() => {
     window.setTimeout(() => useUi.getState().setPhase("shown"), 16);
   });
-  useUi.getState().guardBlur(ENTER_MS + 320);
 }
 
 /**
@@ -121,7 +118,14 @@ async function boot() {
     useUi.getState().pushNotice(`事件通道初始化失败：${describeError(e)}`);
   }
 
-  onWindowShown(() => playEnter());
+  onWindowShown((animate) => {
+    if (animate) {
+      playEnter();
+    } else {
+      cancelLeave();
+      useUi.getState().setPhase("shown");
+    }
+  });
 
   onWindowPrepareHide((hideId) => {
     useUi.getState().setPhase("leaving");

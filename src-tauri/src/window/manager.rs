@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, Wry};
+use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent, Wry};
 
 use crate::storage::config::{AppConfig, ConfigStore};
 
@@ -13,6 +13,8 @@ use crate::storage::config::{AppConfig, ConfigStore};
 /// 超过这个时间就强制隐藏 —— 否则一旦渲染进程卡住或崩了，用户会得到一个
 /// **关不掉的窗口**，只能去任务管理器杀进程。
 const HIDE_GRACE_MS: u64 = 320;
+const SHOW_GUARD: Duration = Duration::from_millis(700);
+const FOCUS_SETTLE: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy)]
 pub enum HideReason {
@@ -21,8 +23,14 @@ pub enum HideReason {
 }
 
 static NEXT_HIDE_ID: AtomicU64 = AtomicU64::new(1);
+static FOCUS_REVISION: AtomicU64 = AtomicU64::new(0);
 static PENDING_HIDE: Mutex<Option<(u64, HideReason)>> = Mutex::new(None);
-static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
+struct ShowGuard {
+    shown: Instant,
+    recheck_scheduled: bool,
+}
+
+static LAST_SHOW: Mutex<Option<ShowGuard>> = Mutex::new(None);
 
 pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
     app.get_webview_window("main")
@@ -33,7 +41,10 @@ pub fn main_window<M: Manager<Wry>>(app: &M) -> Option<WebviewWindow> {
 /// 动画完全由前端用 `transform` / `opacity` 驱动，后端**不**参与逐帧移动：
 /// 每一帧都调 `set_position` 会走系统窗口管理器，抖动且昂贵。
 pub fn show_and_focus(window: &WebviewWindow) {
-    *LAST_SHOW.lock().unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+    *LAST_SHOW.lock().unwrap_or_else(|error| error.into_inner()) = Some(ShowGuard {
+        shown: Instant::now(),
+        recheck_scheduled: false,
+    });
     *PENDING_HIDE
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
@@ -46,10 +57,7 @@ pub fn show_and_focus(window: &WebviewWindow) {
     let _ = window.unminimize();
     let _ = window.set_focus();
 
-    // 前端靠这个事件做两件事：
-    // 1) 抑制「程序化 show 之后立刻到来的 blur」——否则会被失焦隐藏逻辑
-    //    立刻又把窗口藏起来，表现为「按了快捷键窗口一闪而过」；
-    // 2) 播放入场动画。
+    // 前端播放入场动画，主窗和译文窗的失焦通知共用这次唤出的保护期。
     let _ = window.emit_to(window.label(), "window-shown", true);
 }
 
@@ -62,7 +70,6 @@ pub fn toggle<M: Manager<Wry>>(app: &M) {
     let focused = window.is_focused().unwrap_or(false);
 
     if visible && focused {
-        save_position(&window);
         hide_with_animation(&window, HideReason::Explicit);
     } else {
         show_and_focus(&window);
@@ -110,7 +117,7 @@ pub fn hide_with_animation(window: &WebviewWindow, reason: HideReason) {
     });
 }
 
-pub fn should_hide_on_blur(window: &WebviewWindow) -> bool {
+fn should_hide_on_blur(window: &WebviewWindow) -> bool {
     !window.is_focused().unwrap_or(false)
         && !foreground_belongs_to_app()
         && window
@@ -119,17 +126,81 @@ pub fn should_hide_on_blur(window: &WebviewWindow) -> bool {
             .read(|cfg| cfg.hide_on_blur && !cfg.always_on_top)
 }
 
-pub fn hide_main_on_blur(app: &tauri::AppHandle) {
-    if LAST_SHOW
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .is_some_and(|shown| shown.elapsed() < Duration::from_millis(700))
+pub fn watch_focus(window: &WebviewWindow) {
+    let app = window.app_handle().clone();
+    window.on_window_event(move |event| {
+        let WindowEvent::Focused(focused) = event else {
+            return;
+        };
+        let revision = FOCUS_REVISION
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if *focused {
+            let cancelled = PENDING_HIDE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take_if(|(_, reason)| matches!(reason, HideReason::Blur))
+                .is_some();
+            if cancelled {
+                if let Some(main) = main_window(&app) {
+                    let _ = main.emit_to(main.label(), "window-shown", false);
+                }
+            }
+        } else {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(FOCUS_SETTLE).await;
+                let target = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if FOCUS_REVISION.load(Ordering::Relaxed) == revision
+                        && !foreground_belongs_to_app()
+                    {
+                        super::selection::dismiss_unpinned_translation(&target);
+                        hide_main_on_blur(&target);
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn hide_main_on_blur(app: &tauri::AppHandle) {
     {
-        return;
+        let mut last_show = LAST_SHOW.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(guard) = last_show
+            .as_mut()
+            .filter(|guard| guard.shown.elapsed() < SHOW_GUARD)
+        {
+            if !guard.recheck_scheduled {
+                guard.recheck_scheduled = true;
+                recheck_blur_after_show(app.clone(), guard.shown);
+            }
+            return;
+        }
     }
+    hide_main_if_blurred(app);
+}
+
+fn recheck_blur_after_show(app: tauri::AppHandle, shown: Instant) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(shown + SHOW_GUARD)).await;
+        let target = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let same_show = LAST_SHOW
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .is_some_and(|guard| guard.shown == shown);
+            if same_show {
+                hide_main_if_blurred(&target);
+            }
+        });
+    });
+}
+
+fn hide_main_if_blurred(app: &tauri::AppHandle) {
     if let Some(window) = main_window(app) {
         if window.is_visible().unwrap_or(false) && should_hide_on_blur(&window) {
-            save_position(&window);
             hide_with_animation(&window, HideReason::Blur);
         }
     }
@@ -142,9 +213,10 @@ pub fn finish_hide(window: &WebviewWindow, id: u64) {
         .take_if(|(pending_id, _)| *pending_id == id);
     match pending {
         Some((_, HideReason::Blur)) if !should_hide_on_blur(window) => {
-            let _ = window.emit_to(window.label(), "window-shown", true);
+            let _ = window.emit_to(window.label(), "window-shown", false);
         }
         Some(_) => {
+            save_position(window);
             let _ = window.hide();
         }
         None => {}
@@ -197,13 +269,7 @@ pub fn save_position(window: &WebviewWindow) {
         return;
     };
     if let Some(store) = window.app_handle().try_state::<ConfigStore>() {
-        let _ = store.update(|cfg| {
-            if cfg.remember_window_position {
-                cfg.window_x = Some(pos.x);
-                cfg.window_y = Some(pos.y);
-            }
-            Ok(())
-        });
+        let _ = store.remember_window_position(pos.x, pos.y);
     }
 }
 

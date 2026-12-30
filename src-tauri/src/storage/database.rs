@@ -26,6 +26,7 @@ mod summary;
 mod turns;
 pub use pages::ConversationCursor;
 pub use summary::SummarySnapshot;
+pub(crate) use turns::HistoryMessage;
 pub use turns::{AdmittedOutput, TurnTarget};
 
 /// 一步迁移。
@@ -300,6 +301,13 @@ const MIGRATIONS: &[Step] = &[
         CREATE TRIGGER IF NOT EXISTS conversations_delete_admissions
             AFTER DELETE ON conversations BEGIN
                 DELETE FROM turn_admissions WHERE conversation_id = old.id;
+            END;",
+    ),
+    Step::Sql(
+        "CREATE TABLE IF NOT EXISTS deleted_conversations (id TEXT PRIMARY KEY NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS conversations_remember_deletion
+            AFTER DELETE ON conversations BEGIN
+                INSERT OR IGNORE INTO deleted_conversations VALUES (old.id);
             END;",
     ),
 ];
@@ -1117,6 +1125,8 @@ impl Database {
             let tx = conn.unchecked_transaction()?;
             let conversations = Self::read_conversations(&tx, i64::MAX)?;
             let mut out = Vec::with_capacity(conversations.len());
+            // Legacy imports can reuse adjacent row IDs for unrelated messages.
+            // Export only recorded reply bindings.
             let mut stmt = tx.prepare(
                 "SELECT m.id, m.role, m.content, m.reasoning, m.status, m.error_json,
                         m.input_tokens, m.output_tokens, m.images_json, m.created_at,

@@ -143,11 +143,13 @@ const server = createServer(async (req, res) => {
   const lastText = typeof lastUser?.content === "string" ? lastUser.content : "";
   const toolInfo = pickTool(body);
   if (controlled && (url.includes("/chat/completions") || url.includes("/images/generations"))) {
+    const dialogue = messages.filter(({ role }) => role === "user" || role === "assistant");
     record({ url, model: body.model, stream: Boolean(body.stream), text: lastText || body.prompt,
       messages: messages.length, system: messages[0]?.role === "system" ? messages[0].content : null,
       tools: toolInfo.all.length,
       summary: messages.find(({ role, content }) => role === "system" && typeof content === "string" && content.startsWith("以下是对本次对话更早内容的摘要"))?.content ?? null,
-      recent: messages.filter(({ role }) => role === "user" || role === "assistant").slice(-3).map(({ content }) => content),
+      recent: dialogue.slice(-3).map(({ content }) => content),
+      preceding: dialogue.slice(-5, -3).map(({ content }) => content),
       toolResults: messages.filter(({ role }) => role === "tool").map(({ content }) => String(content)),
     });
     if (lastText.startsWith("acceptance-error-body-")) {
@@ -155,6 +157,10 @@ const server = createServer(async (req, res) => {
       res.write('{"error":');
       await hold(lastText, res);
       res.destroy();
+      return;
+    }
+    if (!body.stream && lastText.includes("acceptance-empty-summary")) {
+      sendJson(res, 200, { choices: [{ message: { role: "assistant", content: "" } }] });
       return;
     }
     if (lastText.startsWith("acceptance-hold-")) await hold(lastText, res);

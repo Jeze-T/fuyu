@@ -40,8 +40,8 @@ export function onChatEvent(handler: ChatHandler): () => void {
   };
 }
 
-export async function onWindowShown(handler: () => void): Promise<UnlistenFn> {
-  return listen(WINDOW_SHOWN, () => handler(), { target: "main" });
+export async function onWindowShown(handler: (animate: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>(WINDOW_SHOWN, ({ payload }) => handler(payload), { target: "main" });
 }
 
 export async function onWindowPrepareHide(

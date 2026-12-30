@@ -590,6 +590,21 @@ impl ConfigStore {
         f(&guard)
     }
 
+    pub fn remember_window_position(&self, x: i32, y: i32) -> AppResult<()> {
+        let mut cfg = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let previous = (cfg.window_x, cfg.window_y);
+        let position = (Some(x), Some(y));
+        if !cfg.remember_window_position || previous == position {
+            return Ok(());
+        }
+        (cfg.window_x, cfg.window_y) = position;
+        if let Err(error) = persist(&self.path, &cfg) {
+            (cfg.window_x, cfg.window_y) = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// 读改写 + 落盘。返回闭包的返回值。
     ///
     /// **两条失败路径都要回滚内存**：
@@ -976,6 +991,39 @@ mod tests {
             "落盘失败后内存值必须回滚，否则界面显示的和磁盘上的不一致"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remembering_a_window_position_only_persists_changes() {
+        let (dir, path) = temp_config_path();
+        let store = ConfigStore::load(path.clone());
+        let staging = path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).unwrap();
+
+        store.remember_window_position(100, 200).unwrap();
+        assert_eq!(store.read(|cfg| (cfg.window_x, cfg.window_y)), (None, None));
+        std::fs::remove_dir(&staging).unwrap();
+        store
+            .update(|cfg| {
+                cfg.remember_window_position = true;
+                Ok(())
+            })
+            .unwrap();
+        store.remember_window_position(100, 200).unwrap();
+        let persisted = ConfigStore::load(path);
+        assert_eq!(
+            persisted.read(|cfg| (cfg.window_x, cfg.window_y)),
+            (Some(100), Some(200))
+        );
+
+        std::fs::create_dir(&staging).unwrap();
+        store.remember_window_position(100, 200).unwrap();
+        assert!(store.remember_window_position(200, 300).is_err());
+        assert_eq!(
+            store.read(|cfg| (cfg.window_x, cfg.window_y)),
+            (Some(100), Some(200))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -6,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{context, summary};
 use crate::api::{complete, openai};
 use crate::errors::{code, AppError, AppResult};
-use crate::models::chat::{AcceptedTurn, ChatEvent, ChatMessage};
-use crate::storage::database::{Database, SummarySnapshot};
+use crate::models::chat::{AcceptedTurn, ChatEvent, ChatMessage, MessageStatus};
+use crate::storage::database::{Database, HistoryMessage, SummarySnapshot};
 
 use super::{attach_images, EventEmitter};
 
@@ -33,20 +34,19 @@ impl HistoryContext<'_> {
     ) -> AppResult<context::FittedContext> {
         let mut stored = self.db.summary_snapshot(&accepted.conversation_id)?;
         let budget_for_history = self.budget.saturating_sub(self.overhead);
-        let oversized = context::estimate_tokens(&stored.text) > self.budget / 10;
-        let boundary = stored
-            .boundary
-            .as_deref()
-            .filter(|_| !oversized && !stored.text.trim().is_empty());
-        let message_costs = |messages: &[ChatMessage]| {
+        let boundary = stored.boundary.as_deref().filter(|_| {
+            !stored.text.trim().is_empty() && summary_within_limit(&stored.text, self.budget)
+        });
+        let message_costs = |messages: &[HistoryMessage]| {
             let ids = messages
                 .iter()
-                .filter_map(|message| message.id.as_deref())
+                .filter_map(|entry| entry.message.id.as_deref())
                 .collect::<Vec<_>>();
             let image_costs = self.db.image_token_costs(&accepted.conversation_id, &ids)?;
             let costs: Vec<usize> = messages
                 .iter()
-                .map(|message| {
+                .map(|entry| {
+                    let message = &entry.message;
                     context::estimate_message_tokens(message)
                         + image_costs
                             .get(message.id.as_deref().unwrap_or_default())
@@ -60,13 +60,14 @@ impl HistoryContext<'_> {
         if boundary.is_some() {
             if let Some(messages) = self.db.turn_context(accepted, include_reply, boundary)? {
                 let (costs, images) = message_costs(&messages)?;
-                if let Some(current) = costs.last() {
-                    let protected = recent_complete_cost(&messages, &costs, 0)
-                        .filter(|cost| *cost <= budget_for_history)
-                        .unwrap_or(*current);
-                    if protected + summary_cost(&stored.text) <= budget_for_history {
-                        tail = Some((messages, costs, images));
-                    }
+                // A tail without a bound turn cannot rule out a covered recent turn.
+                let recent = RecentHistory::new(&messages);
+                if recent.complete.is_some()
+                    && self
+                        .budget_after_summary(&recent, &costs, 0, &stored.text)
+                        .is_some()
+                {
+                    tail = Some((messages, costs, images));
                 }
             }
         }
@@ -89,22 +90,39 @@ impl HistoryContext<'_> {
             _ if skip_covered => (0, stored.text.clone()),
             _ => (0, String::new()),
         };
+        let recent = RecentHistory::new(&messages);
         let skipped = if skip_covered { stored.count } else { 0 };
-        let use_estimate =
-            self.overhead + costs[covered..].iter().sum::<usize>() + summary_cost(&text);
-        let rebuild = context::estimate_tokens(&text) > self.budget / 10;
+        let raw_cost = costs[covered..].iter().sum::<usize>();
+        let use_estimate = self.overhead + raw_cost + summary_cost(&text);
+        if let Some(raw_budget) = self
+            .budget_after_summary(&recent, &costs, covered, &text)
+            .filter(|&budget| raw_cost > budget)
+        {
+            let mut tail = HistoryTail {
+                start: covered,
+                cost: raw_cost,
+                omitted: Vec::new(),
+            };
+            tail.trim_cancelled(&messages, &costs, recent.current, raw_budget);
+            // If every other message still fits, there is no older raw interval to roll up.
+            if tail.cost <= raw_budget {
+                let mut fitted = self.assemble(&messages, tail, covered, &text)?;
+                fitted.summarized += skipped;
+                return Ok(fitted);
+            }
+        }
+        let rebuild = !summary_within_limit(&text, self.budget)
+            || recent.is_covered(&costs, covered, budget_for_history);
         if rebuild || use_estimate * 10 >= self.budget * 9 {
             let from = if rebuild { 0 } else { covered };
-            let whole_turn = recent_complete_cost(&messages, &costs, from)
-                .filter(|cost| *cost <= budget_for_history)
-                .unwrap_or(0);
             let frame = summary_cost("x");
             let with_summary = budget_for_history.saturating_sub(self.budget / 10 + frame);
-            let recent_budget = (self.budget / 4).min(with_summary).max(whole_turn);
-            let recent = first_turn_to_keep(&messages, &costs, from, recent_budget);
-            let tail_cost = costs[recent..].iter().sum::<usize>();
+            let recent_budget = (self.budget / 4)
+                .min(with_summary)
+                .max(recent.required_cost(&costs, budget_for_history));
+            let tail = recent.select(&messages, &costs, from, recent_budget);
             let output_limit =
-                (self.budget / 10).min(budget_for_history.saturating_sub(tail_cost + frame));
+                (self.budget / 10).min(budget_for_history.saturating_sub(tail.cost + frame));
             let result = if output_limit == 0 {
                 Ok(())
             } else {
@@ -113,7 +131,7 @@ impl HistoryContext<'_> {
                     &mut stored,
                     &messages,
                     &image_costs,
-                    from..recent,
+                    from..tail.start,
                     if rebuild { "" } else { &text },
                     rebuild,
                     output_limit,
@@ -133,53 +151,78 @@ impl HistoryContext<'_> {
                 text = stored.text;
             }
         }
-        let mut fitted = self.fit_tail(&messages, &costs, covered, &text)?;
+        let mut fitted = self.fit_tail(&messages, &costs, recent, covered, &text)?;
         fitted.summarized += skipped;
         Ok(fitted)
     }
 
     fn fit_tail(
         &self,
-        messages: &[ChatMessage],
+        messages: &[HistoryMessage],
         costs: &[usize],
+        recent: RecentHistory,
         mut covered: usize,
         text: &str,
     ) -> AppResult<context::FittedContext> {
-        let last_cost = costs
-            .last()
-            .copied()
-            .ok_or_else(|| AppError::invalid("找不到本轮问题"))?;
-        if self.overhead + last_cost > self.budget {
+        let available = self.budget.saturating_sub(self.overhead);
+        if costs[recent.current..].iter().sum::<usize>() > available {
             return Err(AppError::invalid("当前问题、附件和模型指令超过输入预算"));
         }
-        let summary = context::summary_message(text);
-        let available = self.budget - self.overhead;
-        let protected = recent_complete_cost(messages, costs, covered)
-            .filter(|cost| *cost <= available)
-            .unwrap_or(last_cost);
-        let include_summary = protected + summary_cost(text) <= available;
-        if !include_summary {
-            covered = 0;
+        let (raw_budget, text) = match self.budget_after_summary(&recent, costs, covered, text) {
+            Some(raw_budget) => (raw_budget, text),
+            None => {
+                covered = 0;
+                (available, "")
+            }
+        };
+        let tail = recent.select(messages, costs, covered, raw_budget);
+        self.assemble(messages, tail, covered, text)
+    }
+
+    fn budget_after_summary(
+        &self,
+        recent: &RecentHistory,
+        costs: &[usize],
+        covered: usize,
+        text: &str,
+    ) -> Option<usize> {
+        let available = self.budget.saturating_sub(self.overhead);
+        if text.trim().is_empty()
+            || !summary_within_limit(text, self.budget)
+            || recent.is_covered(costs, covered, available)
+        {
+            return None;
         }
-        let mut used = self.overhead
-            + if include_summary {
-                summary_cost(text)
-            } else {
-                0
-            };
-        let tail = first_turn_to_keep(messages, costs, covered, self.budget.saturating_sub(used));
-        used += costs[tail..].iter().sum::<usize>();
+        available
+            .checked_sub(summary_cost(text))
+            .filter(|&budget| recent.required_cost(costs, available) <= budget)
+    }
+
+    fn assemble(
+        &self,
+        messages: &[HistoryMessage],
+        tail: HistoryTail,
+        covered: usize,
+        text: &str,
+    ) -> AppResult<context::FittedContext> {
         let mut output = Vec::new();
-        if let Some(summary) = summary.filter(|_| include_summary) {
+        if let Some(summary) = context::summary_message(text) {
             output.push(summary);
         }
-        output.extend_from_slice(&messages[tail..]);
+        output.extend(
+            messages
+                .iter()
+                .enumerate()
+                .skip(tail.start)
+                .filter(|(index, _)| tail.omitted.binary_search(index).is_err())
+                .map(|(_, entry)| entry.message.clone()),
+        );
         attach_images(self.db, &mut output)?;
         Ok(context::FittedContext {
             messages: output,
-            dropped: tail - covered,
+            dropped: tail.start - covered + tail.omitted.len(),
             summarized: covered,
-            estimated_tokens: used,
+            estimated_tokens: self.overhead + summary_cost(text) + tail.cost,
         })
     }
 
@@ -188,7 +231,7 @@ impl HistoryContext<'_> {
         &self,
         turn: &AcceptedTurn,
         stored: &mut SummarySnapshot,
-        messages: &[ChatMessage],
+        messages: &[HistoryMessage],
         image_costs: &std::collections::HashMap<String, usize>,
         interval: std::ops::Range<usize>,
         previous: &str,
@@ -204,7 +247,8 @@ impl HistoryContext<'_> {
         let mut block = Vec::new();
         let mut cost = 0;
         let mut complete = None;
-        for message in &messages[interval.clone()] {
+        for entry in &messages[interval.clone()] {
+            let message = &entry.message;
             let id = message
                 .id
                 .as_deref()
@@ -351,56 +395,150 @@ impl BackgroundSummary {
     }
 }
 
-fn belongs_to_prefix(messages: &[ChatMessage], boundary: Option<&str>) -> Option<usize> {
+fn belongs_to_prefix(messages: &[HistoryMessage], boundary: Option<&str>) -> Option<usize> {
     let id = boundary?;
     messages
         .iter()
         .take(messages.len().saturating_sub(1))
-        .position(|message| message.id.as_deref() == Some(id))
+        .position(|entry| entry.message.id.as_deref() == Some(id))
         .map(|index| index + 1)
 }
 
-fn first_turn_to_keep(
-    messages: &[ChatMessage],
-    costs: &[usize],
-    from: usize,
-    budget: usize,
-) -> usize {
-    let mut start = messages[from..]
-        .iter()
-        .rposition(|message| message.role == "user")
-        .map_or(messages.len() - 1, |index| index + from);
-    let mut used = costs[start..].iter().sum::<usize>();
-    while let Some(prior) = messages[from..start]
-        .iter()
-        .rposition(|message| message.role == "user")
-    {
-        let prior = from + prior;
-        let cost: usize = costs[prior..start].iter().sum();
-        if used + cost > budget {
-            break;
-        }
-        used += cost;
-        start = prior;
-    }
-    start
+struct RecentHistory {
+    current: usize,
+    complete: Option<(usize, usize)>,
 }
 
-fn recent_complete_cost(messages: &[ChatMessage], costs: &[usize], from: usize) -> Option<usize> {
-    let mut users = (from..messages.len())
-        .rev()
-        .filter(|&index| messages[index].role == "user");
-    let mut end = users.next()?;
-    for start in users {
-        if messages[start + 1..end]
-            .iter()
-            .any(|message| message.role == "assistant")
-        {
-            return Some(costs[start..].iter().sum());
+struct HistoryTail {
+    start: usize,
+    cost: usize,
+    omitted: Vec<usize>,
+}
+
+impl HistoryTail {
+    fn trim_cancelled(
+        &mut self,
+        messages: &[HistoryMessage],
+        costs: &[usize],
+        end: usize,
+        budget: usize,
+    ) {
+        for (index, entry) in messages.iter().enumerate().take(end).skip(self.start) {
+            if self.cost <= budget {
+                break;
+            }
+            if entry.message.role == "assistant" && entry.status == MessageStatus::Cancelled {
+                self.omitted.push(index);
+                self.cost -= costs[index];
+            }
         }
-        end = start;
     }
-    None
+}
+
+impl RecentHistory {
+    fn new(messages: &[HistoryMessage]) -> Self {
+        let current = messages
+            .iter()
+            .rposition(|entry| entry.message.role == "user")
+            .unwrap_or_else(|| messages.len().saturating_sub(1));
+        let mut replies = HashMap::new();
+        for (index, entry) in messages[..current].iter().enumerate().rev() {
+            if entry.message.role == "user" {
+                if let Some(reply) = entry.message.id.as_deref().and_then(|id| replies.get(id)) {
+                    return Self {
+                        current,
+                        complete: Some((index, *reply)),
+                    };
+                }
+            } else if entry.message.role == "assistant" && entry.status == MessageStatus::Ok {
+                if let Some(question_id) = entry.reply_to_message_id.as_deref() {
+                    replies.entry(question_id).or_insert(index);
+                }
+            }
+        }
+        Self {
+            current,
+            complete: None,
+        }
+    }
+
+    fn fitting_turn(&self, costs: &[usize], budget: usize) -> Option<(usize, usize)> {
+        let current_cost: usize = costs[self.current..].iter().sum();
+        self.complete
+            .filter(|&(question, reply)| current_cost + costs[question] + costs[reply] <= budget)
+    }
+
+    fn is_covered(&self, costs: &[usize], covered: usize, budget: usize) -> bool {
+        self.current < covered
+            || self
+                .fitting_turn(costs, budget)
+                .is_some_and(|(question, _)| question < covered)
+    }
+
+    fn required_cost(&self, costs: &[usize], budget: usize) -> usize {
+        let current_cost: usize = costs[self.current..].iter().sum();
+        current_cost
+            + self
+                .fitting_turn(costs, budget)
+                .map_or(0, |(question, reply)| costs[question] + costs[reply])
+    }
+
+    fn select(
+        &self,
+        messages: &[HistoryMessage],
+        costs: &[usize],
+        from: usize,
+        budget: usize,
+    ) -> HistoryTail {
+        let current_cost = costs[self.current..].iter().sum::<usize>();
+        let mut tail = HistoryTail {
+            start: self.current,
+            cost: current_cost,
+            omitted: Vec::new(),
+        };
+        if let Some((question, reply)) = self
+            .fitting_turn(costs, budget)
+            .filter(|&(question, _)| question >= from)
+        {
+            tail.start = question;
+            tail.cost = costs[question..].iter().sum();
+            tail.trim_cancelled(messages, costs, self.current, budget);
+            if tail.cost > budget {
+                // Keep both messages of the bound turn even if an intervening input is oversized.
+                tail.cost = current_cost + costs[question] + costs[reply];
+                tail.omitted.clear();
+                for index in (question + 1..self.current).rev() {
+                    if index == reply {
+                        continue;
+                    }
+                    if messages[index].message.role == "user" && tail.cost + costs[index] <= budget
+                    {
+                        tail.cost += costs[index];
+                    } else {
+                        tail.omitted.push(index);
+                    }
+                }
+                tail.omitted.reverse();
+            }
+        }
+        while let Some(prior) = messages[from..tail.start]
+            .iter()
+            .rposition(|entry| entry.message.role == "user")
+        {
+            let prior = from + prior;
+            let cost: usize = costs[prior..tail.start].iter().sum();
+            if tail.cost + cost > budget {
+                break;
+            }
+            tail.cost += cost;
+            tail.start = prior;
+        }
+        tail
+    }
+}
+
+fn summary_within_limit(text: &str, budget: usize) -> bool {
+    context::estimate_tokens(text) <= budget / 10
 }
 
 fn summary_cost(text: &str) -> usize {

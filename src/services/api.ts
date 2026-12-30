@@ -313,11 +313,11 @@ export const api = {
   // ---- 窗口
   showWindow: () => invoke<void>("show_window"),
   hideWindow: () => invoke<void>("hide_window"),
-  hideWindowOnBlur: () => invoke<void>("hide_window_on_blur"),
   finishHide: (hideId: number) => invoke<void>("finish_hide", { hideId }),
   toggleWindow: () => invoke<void>("toggle_window"),
   setWindowMode: (expanded: boolean) =>
     invoke<void>("set_window_mode", { expanded }),
+  startWindowDrag: () => invoke<void>("start_window_drag"),
   saveWindowPosition: () => invoke<void>("save_window_position"),
   getShortcut: () => invoke<string>("get_shortcut"),
   setShortcut: (shortcut: string) =>

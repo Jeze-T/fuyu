@@ -13,7 +13,6 @@ import { useWindowDrag } from "../lib/window-drag";
 import { useEffect, useMemo, useRef } from "react";
 
 import { describeResult, MAX_COMPARE_TARGETS } from "../lib/compare";
-import { api } from "../services/api";
 import { useChat } from "../stores/chat";
 import { useCompare } from "../stores/compare";
 import { useProviders } from "../stores/providers";
@@ -46,6 +45,7 @@ function CompareBody() {
     setQuestion,
     setTargets,
     run,
+    stop,
     stopAll,
     adopt,
     closePanel,
@@ -178,9 +178,7 @@ function CompareBody() {
                   {result.streaming ? (
                     <button
                       className="ghost-button"
-                      onClick={() =>
-                        void api.chatCancel(result.requestId).catch(() => false)
-                      }
+                      onClick={() => void stop(result.requestId)}
                     >
                       停止
                     </button>

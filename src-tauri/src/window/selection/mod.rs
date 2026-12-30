@@ -105,21 +105,13 @@ pub fn trigger(app: &AppHandle) {
 
 pub fn keep_action_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
+        manager::watch_focus(&window);
         let app = app.clone();
-        window.on_window_event(move |event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 close(&app);
             }
-            WindowEvent::Focused(false) => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                    let target = app.clone();
-                    let _ = app.run_on_main_thread(move || manager::hide_main_on_blur(&target));
-                });
-            }
-            _ => {}
         });
     }
 }
@@ -302,7 +294,7 @@ fn show_toolbar(app: &AppHandle, (id, text, origin): &(String, String, Origin)) 
     }
 }
 
-fn dismiss_popup(app: &AppHandle, include_pinned: bool) {
+fn dismiss_popup(app: &AppHandle, include_translation: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let selection = handle.state::<Selection>();
@@ -315,12 +307,26 @@ fn dismiss_popup(app: &AppHandle, include_pinned: bool) {
                 .current
                 .as_ref()
                 .is_some_and(|(_, trigger)| *trigger == Trigger::Automatic)
-                && (include_pinned || !state.translation.as_ref().is_some_and(|card| card.pinned))
+                && (include_translation || state.translation.is_none())
         };
         if dismiss {
             close(&handle);
         }
     });
+}
+
+pub(super) fn dismiss_unpinned_translation(app: &AppHandle) {
+    let selection = app.state::<Selection>();
+    let dismiss = selection
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .translation
+        .as_ref()
+        .is_some_and(|card| !card.pinned);
+    if dismiss {
+        close(app);
+    }
 }
 
 fn close(app: &AppHandle) {
@@ -352,6 +358,7 @@ pub fn allows_command(label: &str, command: &str) -> bool {
                 | "selection_action"
                 | "selection_pin_translation"
                 | "selection_lookup_pronunciations"
+                | "start_window_drag"
         )
 }
 

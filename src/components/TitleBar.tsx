@@ -7,8 +7,7 @@ import { useUi } from "../stores/ui";
 /**
  * 无边框窗口的自绘标题栏。
  *
- * 拖动必须调用 `startDragging()`（走系统的窗口拖动），而不是自己在 mousemove
- * 里算位移 —— 后者在缩放比例不为 100% 的显示器上会漂移。
+ * 使用系统的原生窗口拖动，保留不同显示缩放比例下的移动精度。
  */
 export function TitleBar() {
   const expanded = useUi((s) => s.expanded);

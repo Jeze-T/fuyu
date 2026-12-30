@@ -8,12 +8,14 @@ const api = vi.hoisted(() => ({
   chatAdmission: vi.fn(),
   chatTaskState: vi.fn(),
   chatCancel: vi.fn(),
+  chatApproveTool: vi.fn(),
   getConversation: vi.fn(),
   getConversationMetadata: vi.fn(),
   listConversations: vi.fn(),
   setConversationModel: vi.fn(),
   deleteMessage: vi.fn(),
   deleteConversation: vi.fn(),
+  clearAllHistory: vi.fn(),
 }));
 
 vi.mock("../services/api", () => ({ api }));
@@ -296,6 +298,125 @@ describe("history and draft ownership", () => {
     expect(api.deleteConversation).toHaveBeenCalledWith("A", [requestId]);
     expect(useDrafts.getState().submissions.A).toBeUndefined();
     expect(useDrafts.getState().reserveReferences("B").length).toBe(acceptedByDatabase ? 0 : 1);
+  });
+
+  it("consumes recovered references before a delayed status lookup and history clear", async () => {
+    const chat = useChat.getState();
+    await chat.selectConversation("A");
+    const drafts = useDrafts.getState();
+    drafts.update("A", "text", "question");
+    drafts.addReference({ captureId: "quote", text: "selection" });
+    drafts.reserveReferences("A");
+    drafts.retainSubmission("A", { draft: useDrafts.getState().conversations.A, content: "question", skillId: null });
+    const state = deferred<null>();
+    api.chatSubmit.mockRejectedValueOnce("lost acknowledgement");
+    api.chatAdmission.mockImplementationOnce(async () => accepted(api.chatSubmit.mock.calls[0][0]));
+    api.chatTaskState.mockReturnValueOnce(state.promise);
+    api.clearAllHistory.mockResolvedValueOnce([]);
+
+    const sending = chat.send("question");
+    await vi.waitFor(() => expect(api.chatTaskState).toHaveBeenCalled());
+    const [request] = api.chatSubmit.mock.calls[0];
+    chat.handleEvent({ type: "finish", requestId: request.requestId, seq: 1, reason: "stop" });
+    await chat.clearHistory();
+    state.resolve(null);
+    expect(await sending).toBe(true);
+    expect(useDrafts.getState().references).toEqual([]);
+  });
+
+  it("clears drafts for off-page history while keeping the unsent new conversation", async () => {
+    const chat = useChat.getState();
+    const drafts = useDrafts.getState();
+    const { draftId } = useChat.getState();
+    useChat.setState({ conversations: [conversation("B")] });
+    await chat.selectConversation("off-page", "old");
+    drafts.update("off-page", "text", "history draft");
+    drafts.update("off-page", "images", [{ id: "image", url: "data:image/png;base64,AAAA" }]);
+    drafts.update(draftId, "text", "new conversation draft");
+    await chat.selectConversation("B");
+    api.clearAllHistory.mockResolvedValueOnce([]);
+
+    await chat.clearHistory();
+    await chat.selectConversation("off-page");
+    expect(useDrafts.getState().conversations["off-page"]).toBeUndefined();
+    expect(useDrafts.getState().conversations[draftId].text).toBe("new conversation draft");
+  });
+
+  it("keeps a more recent anchored view when a prior submission is accepted", async () => {
+    const chat = useChat.getState();
+    await chat.selectConversation("A");
+    const receipt = deferred<AcceptedTurn>();
+    api.chatSubmit.mockReturnValueOnce(receipt.promise);
+    const sending = chat.send("question");
+    api.getConversation.mockResolvedValueOnce({
+      conversation: conversation("A"), messages: [stored("old", "assistant", "anchor")], hasOlder: true,
+    }).mockResolvedValueOnce({
+      conversation: conversation("A"), messages: [stored("older", "user", "older")], hasOlder: false,
+    });
+    await chat.selectConversation("A", "old");
+    await chat.loadOlderMessages();
+    receipt.resolve(accepted(api.chatSubmit.mock.calls[0][0]));
+    expect(await sending).toBe(true);
+    expect(useChat.getState().historyAnchor).toBe("old");
+    expect(useChat.getState().highlightMessageId).toBe("old");
+    expect(useChat.getState().messages.map(({ id }) => id)).toEqual(["older", "old"]);
+  });
+
+  it("converts a restored pending draft into its accepted conversation", async () => {
+    const chat = useChat.getState();
+    const { draftId } = useChat.getState();
+    const receipt = deferred<AcceptedTurn>();
+    api.chatSubmit.mockReturnValueOnce(receipt.promise);
+    const sending = chat.send("question");
+    await chat.newConversation();
+    chat.restoreDraft(draftId);
+    expect(useChat.getState().draftId).toBe(draftId);
+
+    const turn = accepted(api.chatSubmit.mock.calls[0][0]);
+    receipt.resolve(turn);
+    expect(await sending).toBe(true);
+    expect(useChat.getState().activeId).toBe(draftId);
+    expect(useChat.getState().live[draftId]?.id).toBe(turn.assistantMessageId);
+    await chat.cancel();
+    expect(api.chatCancel).toHaveBeenCalledWith(turn.requestId);
+  });
+
+  it("ignores an approval or stop failure from a settled request", async () => {
+    const chat = useChat.getState();
+    await chat.selectConversation("A");
+    await chat.send("first");
+    const [first] = api.chatSubmit.mock.calls[0];
+    const approval = deferred<boolean>();
+    const cancellation = deferred<boolean>();
+    api.chatApproveTool.mockReturnValueOnce(approval.promise);
+    api.chatCancel.mockReturnValueOnce(cancellation.promise);
+    const approving = chat.approveTool(first.requestId, "tool", true, "once");
+    const cancelling = chat.cancel();
+    chat.handleEvent({ type: "finish", requestId: first.requestId, seq: 1, reason: "stop" });
+    expect(await chat.send("second")).toBe(true);
+    approval.reject(new Error("old approval"));
+    cancellation.reject(new Error("old stop"));
+    await Promise.all([approving, cancelling]);
+    expect(useChat.getState().conversationErrors.A).toBeUndefined();
+  });
+
+  it("removes a terminal reply and ignores its pending history read after deletion", async () => {
+    const chat = useChat.getState();
+    await chat.selectConversation("A");
+    await chat.send("question");
+    const turn = accepted(api.chatSubmit.mock.calls[0][0]);
+    const stale = deferred<unknown>();
+    api.getConversation.mockReturnValueOnce(stale.promise);
+    chat.handleEvent({ type: "finish", requestId: turn.requestId, seq: 1, reason: "stop" });
+    api.deleteMessage.mockResolvedValueOnce(undefined);
+    await chat.deleteMessage(turn.assistantMessageId);
+    stale.resolve({
+      conversation: conversation("A"), messages: [stored(turn.assistantMessageId, "assistant", "deleted")], hasOlder: false,
+    });
+    await stale.promise;
+    expect(useChat.getState().live.A).toBeUndefined();
+    expect(useChat.getState().messages).toEqual([]);
+    expect(useChat.getState().conversationErrors.A).toBeUndefined();
   });
 
   it("does not use the last item of a search page as a regeneration target", async () => {

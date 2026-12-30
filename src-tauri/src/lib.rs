@@ -110,10 +110,10 @@ pub fn run() {
         // ---- 窗口
         commands::window::show_window,
         commands::window::hide_window,
-        commands::window::hide_window_on_blur,
         commands::window::finish_hide,
         commands::window::toggle_window,
         commands::window::set_window_mode,
+        commands::window::start_window_drag,
         commands::window::save_window_position,
         commands::window::get_shortcut,
         commands::window::set_shortcut,
@@ -221,6 +221,7 @@ pub fn run() {
             // 飞到窗口位置，如果留着系统阴影，会先把窗口的真实尺寸暴露出来，
             // 看起来像闪了一下。
             if let Some(window) = app.get_webview_window("main") {
+                window::manager::watch_focus(&window);
                 let _ = window.set_shadow(false);
                 let config = app.state::<storage::config::ConfigStore>();
                 window.set_always_on_top(config.read(|cfg| cfg.always_on_top))?;

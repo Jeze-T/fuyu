@@ -659,6 +659,7 @@ const scenarios = {
       assert(!(await mockState()).observed.some(({ text }) => text === early.content || text === compareText),
         "聊天和对比在 Rust 注册前收到停止后均为零 HTTP");
       const late = request("clear-late", `验收清空后到达的旧提交 ${suffix}`);
+      await eventually(async () => !await status(waiting), "已受理的原首发完成结算");
       await ipc("clear_all_history", { pendingRequests: [late.requestId] });
       for (let attempt = 0; attempt < 2; attempt++) {
         const rejected = await ipc("chat_submit", { request: late }).then(() => false, () => true);
@@ -666,6 +667,53 @@ const scenarios = {
       }
       assert(dbCounts().conversations === 0 && !(await mockState()).observed.some(({ text }) => text === late.content),
         "迟到的旧首发没有重建会话或发 HTTP");
+      const observedBeforeReplay = (await mockState()).observed.filter(({ text }) => text === waiting.content).length;
+      assert(observedBeforeReplay === 1, "原首发已向模型发送恰好一次");
+      const replayed = await ipc("chat_submit", { request: waiting }).then(() => true, () => false);
+      assert(!replayed && dbCounts().conversations === 0 && dbCounts().messages === 0,
+        "清空后重放已完成首发，不重建会话或消息");
+      assert((await mockState()).observed.filter(({ text }) => text === waiting.content).length === observedBeforeReplay,
+        "重放已完成首发没有再发 HTTP");
+
+      for (const mode of ["retry", "retryImage"]) {
+        const id = `review-unbound-${mode}-${suffix}`;
+        const replyId = `${id}-answer`;
+        const content = `验收不相关的旧问题 ${id}`;
+        const image = mode === "retryImage" ? { generationKind: "image" } : {};
+        await ipc("import_history", { json: JSON.stringify({
+          app: "fuyu", version: 1, exportedAt: 0, conversations: [{
+            id, providerId: "acceptance-mock", modelKey: "mock-model", messages: [
+              { id: `${id}-user`, role: "user", content, createdAt: 1 },
+              { id: replyId, role: "assistant", content: "原问题缺失的旧回答", createdAt: 2, ...image },
+            ],
+          }],
+        }) });
+        const database = new DatabaseSync(dbPath());
+        try {
+          // Mimic v18 import: surviving messages stayed, with no prompt binding row.
+          const binding = database.prepare("SELECT user_message_id FROM reply_prompts WHERE assistant_message_id = ?");
+          database.prepare("DELETE FROM reply_prompts WHERE assistant_message_id = ?").run(replyId);
+          const reply = database.prepare("SELECT content, status, images_json FROM messages WHERE id = ?");
+          const previous = reply.get(replyId);
+          const retry = {
+            requestId: `${id}-attempt`, conversationId: id, targetMessageId: replyId,
+            providerId: "acceptance-mock", modelKey: "mock-model", mode,
+          };
+          const result = await evalJs(`
+            return window.__TAURI_INTERNALS__.invoke("chat_submit", ${JSON.stringify({ request: retry })})
+              .then(() => null, (error) => error);
+          `);
+          await eventually(async () => !await status(retry), "旧回复未启动任务或已结束");
+          assert(result?.code === "invalid_input" && result.message.includes("无法安全重试"),
+            `${mode} 缺少原问题绑定时明确拒绝受理`);
+          assert(JSON.stringify(reply.get(replyId)) === JSON.stringify(previous) && !binding.get(replyId),
+            `${mode} 拒绝时保留旧回答且不写推断绑定`);
+          assert(!(await mockState()).observed.some(({ text }) => text === content), `${mode} 拒绝后零 HTTP`);
+        } finally {
+          database.close();
+          await ipc("delete_conversation", { id });
+        }
+      }
     } finally {
       await fetch(`${MOCK}/release`, { method: "POST" });
       await ipc("update_settings", { patch: { maxConcurrentGenerations: 5 } });
@@ -734,9 +782,11 @@ const scenarios = {
     const modelKey = "mock-model";
     const importFixture = async (suffix, source, summary = "") => {
       const conversationId = `${id}-${suffix}`;
-      const messages = source.map((content, index) => ({
+      const messages = source.map((entry, index) => ({
         id: `${conversationId}-${index}`, role: index % 2 ? "assistant" : "user",
-        content, createdAt: index + 1,
+        createdAt: index + 1,
+        ...(index % 2 ? { replyToMessageId: `${conversationId}-${index - 1}` } : {}),
+        ...(typeof entry === "string" ? { content: entry } : entry),
       }));
       const conversation = { id: conversationId, providerId, modelKey, messages };
       if (summary) Object.assign(conversation, {
@@ -753,6 +803,7 @@ const scenarios = {
       await eventually(async () => !await ipc("chat_task_state", { requestId }), "摘要复验问答结算", 45_000);
       return (await mockState()).observed.find(({ stream, text }) => stream && text === content);
     };
+    const { systemPrompt } = await ipc("get_config");
     try {
       await ipc("update_settings", { patch: { contextBudgetTokens: 32000 } });
       const question = "最近完整问题".repeat(2350);
@@ -777,8 +828,139 @@ const scenarios = {
       const restored = await ipc("get_conversation_metadata", { id: small });
       assert(shrunk?.summary && restored.summary && restored.summary !== previous && shrunk.summary.includes(restored.summary),
         "预算从 32000 降为 1000 后重建摘要，并在本轮实际请求送出");
+
+      const inherited = ["旧边界完整问题", "旧边界完整回答"];
+      const covered = await importFixture("covered", inherited, "旧摘要覆盖最近完整问答");
+      const inheritedInput = "验收旧摘要边界后的新问题";
+      const inheritedRequest = await sendQuestion(covered, inheritedInput);
+      assert(JSON.stringify(inheritedRequest?.recent) === JSON.stringify([...inherited, inheritedInput]),
+        "旧摘要边界覆盖最近轮次时，实际出站仍保留完整问答");
+      const history = await ipc("get_conversation", { id: covered });
+      assert(inherited.every((text, index) => history.messages[index]?.content === text),
+        "复用旧摘要边界的会话仍保存原文");
+
+      const attachment = await evalJs(`
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 1;
+        return canvas.toDataURL("image/png");
+      `);
+      const complete = ["停止前最近的完整问题", "停止前最近的完整回答"];
+      const partial = ["后来停止的问题", "停止前已收到的部分回答"];
+      const cancelled = await importFixture("cancelled", [
+        { content: complete[0], imagesJson: JSON.stringify([attachment]) }, complete[1],
+        partial[0], { content: partial[1], status: "cancelled" },
+      ], "旧摘要已覆盖最近的完整问答");
+      const afterCancel = "停止后的追问验收";
+      const continuation = await sendQuestion(cancelled, afterCancel);
+      const originalQuestion = continuation?.preceding[0];
+      assert(Array.isArray(originalQuestion) && originalQuestion.some(({ type, text }) => type === "text" && text === complete[0]) &&
+        originalQuestion.some(({ image_url }) => image_url?.url === attachment) &&
+        continuation.preceding[1] === complete[1] &&
+        JSON.stringify(continuation.recent) === JSON.stringify([...partial, afterCancel]),
+        "取消后的部分回复不替代最近完整问答，实际出站保留完整原文和附件");
+      const cancelledHistory = (await ipc("get_conversation", { id: cancelled })).messages;
+      assert([...complete, ...partial].every((text, index) => cancelledHistory[index]?.content === text) &&
+        cancelledHistory[0]?.images?.[0] === attachment && cancelledHistory[3]?.status === "cancelled",
+        "SQLite 保留完整与取消轮次的原文、附件和取消状态");
+
+      const orphan = "原问题已经删除的成功回答";
+      const orphaned = await importFixture("orphaned", [
+        { content: complete[0], imagesJson: JSON.stringify([attachment]) }, complete[1],
+        partial[0], { content: "", status: "cancelled" },
+        { role: "assistant", content: orphan, replyToMessageId: `${id}-deleted-question` },
+      ], "旧摘要覆盖完整问答");
+      const orphanInput = "孤立回答之后的追问";
+      const orphanRequest = await sendQuestion(orphaned, orphanInput);
+      assert(orphanRequest?.preceding[0]?.some?.(({ image_url }) => image_url?.url === attachment) &&
+        orphanRequest.preceding[1] === complete[1] &&
+        JSON.stringify(orphanRequest.recent) === JSON.stringify([partial[0], orphan, orphanInput]),
+        "原问题已删除的回答不顶替有真实绑定的问答，出站仍带原文和图片");
+
+      const longCancelledAnswer = "后来停止的长回答".repeat(250);
+      const longCancelled = await importFixture("long-cancelled", [
+        { content: complete[0], imagesJson: JSON.stringify([attachment]) }, complete[1],
+        partial[0], { content: longCancelledAnswer, status: "cancelled" },
+      ], "旧摘要覆盖最近完整问答");
+      const longInput = "停止长回答后的追问";
+      const longRequest = await sendQuestion(longCancelled, longInput);
+      assert(longRequest?.preceding[0]?.some?.(({ image_url }) => image_url?.url === attachment) &&
+        JSON.stringify(longRequest.recent) === JSON.stringify([complete[1], partial[0], longInput]),
+        "预算不足时只省略中断的长回复，实际出站保留完整问答、图片和当前追问");
+      const longHistory = (await ipc("get_conversation", { id: longCancelled })).messages;
+      assert(longHistory[0]?.images?.[0] === attachment &&
+        longHistory[3]?.content === longCancelledAnswer && longHistory[3]?.status === "cancelled",
+        "省略仅影响出站，SQLite 保留长取消回复及图片");
+
+      await ipc("update_settings", { patch: { systemPrompt: "验收" } });
+      const oldSummary = "旧会话的已确认事实".padEnd(70, "。");
+      const recentQuestion = "带图的完整问题".padEnd(38, "问");
+      const recentAnswer = "已经成功的完整回答".padEnd(70, "答");
+      const pendingQuestion = "随后的取消轮问题".padEnd(40, "问");
+      const pendingAnswer = "本次不带出的半截回答".padEnd(471, "截");
+      const nextQuestion = "摘要和原文共同使用预算".padEnd(45, "问");
+      const earlyHistory = ["甲".repeat(650), "乙".repeat(650)];
+      const boundQuestion = { content: recentQuestion, imagesJson: JSON.stringify([attachment]) };
+      const sharedBudget = await importFixture("summary-shared-budget", [
+        ...earlyHistory, boundQuestion, recentAnswer,
+        pendingQuestion, { content: pendingAnswer, status: "cancelled" },
+      ], oldSummary);
+      const originalSummary = await ipc("get_conversation_metadata", { id: sharedBudget });
+      const sharedRequest = await sendQuestion(sharedBudget, nextQuestion);
+      const sharedMetadata = await ipc("get_conversation_metadata", { id: sharedBudget });
+      const sharedHistory = (await ipc("get_conversation", { id: sharedBudget })).messages;
+      const sharedPicture = sharedRequest?.preceding.at(-1);
+      assert(sharedRequest?.summary?.includes(oldSummary) &&
+        sharedPicture?.some?.(({ text }) => text === recentQuestion) &&
+        sharedPicture.some(({ image_url }) => image_url?.url === attachment) &&
+        JSON.stringify(sharedRequest.recent) === JSON.stringify([recentAnswer, pendingQuestion, nextQuestion]),
+        "原文单独能装下、加摘要才超限时，实际请求保留摘要、完整问答、图片和新问题，只省略取消的半截回答");
+      assert(sharedMetadata.summary === oldSummary &&
+        sharedMetadata.summaryCoveredMessageId === originalSummary.summaryCoveredMessageId &&
+        sharedHistory[4]?.content === pendingQuestion && sharedHistory[5]?.content === pendingAnswer &&
+        sharedHistory[5]?.status === "cancelled" && sharedHistory[2]?.images?.[0] === attachment &&
+        !(await mockState()).observed.some(({ stream, text }) => !stream && text.includes(oldSummary)),
+        "取消回复仅从出站省略，SQLite 原件和摘要边界保留，预算已适配时不再请求摘要");
+
+      const shortHistory = ["正常装配的前一轮问题".padEnd(285, "问"), "正常装配的前一轮回答", recentQuestion, recentAnswer];
+      const normal = await importFixture("summary-no-pressure", [...earlyHistory, ...shortHistory], oldSummary);
+      const normalQuestion = "未触发压缩时正常装配";
+      const normalRequest = await sendQuestion(normal, normalQuestion);
+      assert(normalRequest?.summary?.includes(oldSummary) &&
+        JSON.stringify([...normalRequest.preceding, ...normalRequest.recent]) ===
+          JSON.stringify([...shortHistory, normalQuestion]) &&
+        (await ipc("get_conversation_metadata", { id: normal })).summaryCoveredMessageId === `${normal}-1`,
+        "未触发压缩时，旧摘要和边界后的原文正常发送，原文可超过压缩阶段的四分之一参考值");
+
+      const middle = ["未压缩的新增问题".padEnd(337, "问"), "未压缩的新增回答".padEnd(334, "答")];
+      const incremental = await importFixture("summary-increment", [
+        ...earlyHistory, ...middle, recentQuestion, recentAnswer,
+      ], oldSummary);
+      const incrementalQuestion = "验证旧摘要与新增历史合并".padEnd(45, "问");
+      const rolled = await sendQuestion(incremental, incrementalQuestion);
+      const incrementalMetadata = await ipc("get_conversation_metadata", { id: incremental });
+      const merges = (await mockState()).observed.filter(({ stream, text }) =>
+        !stream && middle.some((part) => text.includes(part)));
+      assert(merges[0]?.text.includes(oldSummary) && middle.every((part) => merges.some(({ text }) => text.includes(part))) &&
+        merges.every(({ text }) => !text.includes(recentQuestion)) &&
+        rolled?.summary?.includes(incrementalMetadata.summary) && incrementalMetadata.summary !== oldSummary &&
+        incrementalMetadata.summaryCoveredMessageId === `${incremental}-3` &&
+        JSON.stringify(rolled.recent) === JSON.stringify([recentQuestion, recentAnswer, incrementalQuestion]),
+        "触发增量压缩时，模型只合并旧摘要和中间未覆盖历史，新摘要与近期完整问答、追问一同出站");
+
+      const failing = await importFixture("failed-rebuild", [
+        "acceptance-empty-summary ".repeat(80), "早期回答".repeat(70), "原文问题", "原文回答",
+      ], previous);
+      const failedInput = "摘要重建失败仍保留当前问答验收";
+      const failedRequest = await sendQuestion(failing, failedInput);
+      assert((await mockState()).observed.some(({ stream, text }) => !stream && text.includes("acceptance-empty-summary")),
+        "真实模型服务收到了摘要重建请求并返回空摘要");
+      assert(failedRequest && !failedRequest.summary &&
+        JSON.stringify(failedRequest.recent) === JSON.stringify(["原文问题", "原文回答", failedInput]),
+        "摘要重建失败后出站不带超限摘要并保留最近原文");
+      assert((await ipc("get_conversation_metadata", { id: failing })).summary === previous,
+        "摘要重建失败时持久存储仍保留旧摘要");
     } finally {
-      await ipc("update_settings", { patch: { contextBudgetTokens: 8000 } });
+      await ipc("update_settings", { patch: { contextBudgetTokens: 8000, systemPrompt } });
     }
   },
 

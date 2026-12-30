@@ -327,6 +327,26 @@ describe("stopAll", () => {
     await sending;
   });
 
+  it("stops only the selected request before its launch acknowledgement", async () => {
+    let acknowledge!: () => void;
+    const launch = new Promise<void>((resolve) => { acknowledge = resolve; });
+    api.chatSend.mockReturnValue(launch);
+    useCompare.setState({
+      question: "question",
+      targets: [
+        { providerId: "deepseek", modelKey: "deepseek-chat" },
+        { providerId: "openai", modelKey: "gpt-4o" },
+      ],
+    });
+    const compare = useCompare.getState();
+    const sending = compare.run();
+    const [{ requestId }] = useCompare.getState().results;
+    await compare.stop(requestId);
+    expect(api.chatCancel.mock.calls).toEqual([[requestId, true]]);
+    acknowledge();
+    await sending;
+  });
+
   it("只取消还在跑的那几路", async () => {
     useCompare.setState({
       results: [

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { useWindowDrag } from "../lib/window-drag";
 import { api } from "../services/api";
 import type { SelectionPronunciation } from "../types";
 
@@ -26,6 +27,11 @@ export function SelectionTranslation({ card, togglePin }: { card: TranslationVie
   const [speechError, setSpeechError] = useState("");
   const [pronunciations, setPronunciations] = useState<SelectionPronunciation[] | null>();
   const [lookingUp, setLookingUp] = useState(false);
+  const [dragError, setDragError] = useState("");
+  const onDragStart = useWindowDrag({
+    rememberPosition: false,
+    onError: () => setDragError("无法拖动译文窗口"),
+  });
 
   const lookup = async () => {
     setLookingUp(true);
@@ -85,7 +91,7 @@ export function SelectionTranslation({ card, togglePin }: { card: TranslationVie
   const lookupWord = card.lookupWord;
   return (
     <main className="translation">
-      <header>
+      <header onMouseDown={onDragStart}>
         <strong>翻译</strong>
         {card.requestId ? (
           <div className="translation-actions">
@@ -129,6 +135,7 @@ export function SelectionTranslation({ card, togglePin }: { card: TranslationVie
           </div>
         ) : null}
         {speechError ? <p role="status">{speechError}</p> : null}
+        {dragError ? <p role="status">{dragError}</p> : null}
         <div aria-live="polite">
           {card.text}
           {card.status ? <p role="status">{card.status}</p> : null}

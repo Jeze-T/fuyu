@@ -248,7 +248,7 @@ pub(super) fn capture_selection(
         if automatic && key == CopyKey::CtrlC {
             return Err("此控件未提供可安全自动读取的选区".into());
         }
-        copy_selection(target, owner, focus, key, logs)
+        copy_selection(target, owner, focus, key, is_chromium_window(&class), logs)
     })
 }
 
@@ -269,16 +269,39 @@ fn focused_control(target: windows::Win32::Foundation::HWND) -> isize {
 }
 
 #[cfg(windows)]
+fn is_chromium_message_window(writer: windows::Win32::Foundation::HWND) -> bool {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+
+    let mut previous = None;
+    while let Ok(window) = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            previous,
+            w!("Chrome_MessageWindow"),
+            PCWSTR::null(),
+        )
+    } {
+        if window == writer {
+            return true;
+        }
+        previous = Some(window);
+    }
+    false
+}
+
+#[cfg(windows)]
 fn copy_selection(
     target: windows::Win32::Foundation::HWND,
     owner: isize,
     focus: isize,
     key: CopyKey,
+    chromium: bool,
     logs: &crate::diagnostics::LogBuffer,
 ) -> Result<String, String> {
     use windows::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOTOWNER,
+        GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOT,
     };
 
     if !wait_for_modifier_release(MODIFIER_RELEASE_TIMEOUT) {
@@ -290,12 +313,20 @@ fn copy_selection(
     let before = unsafe { GetClipboardSequenceNumber() };
     let previous = previous.filter(|_| snapshot_sequence == before);
     let mut target_pid = 0;
-    unsafe { GetWindowThreadProcessId(target, Some(&mut target_pid)) };
+    let target_thread = unsafe { GetWindowThreadProcessId(target, Some(&mut target_pid)) };
+    let source_root = unsafe { GetAncestor(target, GA_ROOT) };
     let fresh_owner = || unsafe {
         let owner = GetClipboardOwner().ok()?;
         let mut clipboard_pid = 0;
-        GetWindowThreadProcessId(owner, Some(&mut clipboard_pid));
-        (target_pid != 0 && target_pid == clipboard_pid).then_some(owner)
+        let writer_thread = GetWindowThreadProcessId(owner, Some(&mut clipboard_pid));
+        if target_pid == 0 || target_pid != clipboard_pid {
+            return None;
+        }
+        let source_window = !source_root.0.is_null() && GetAncestor(owner, GA_ROOT) == source_root;
+        // Chromium 在源 GUI 线程上通过独立的仅消息窗口持有剪贴板。
+        (source_window
+            || (chromium && writer_thread == target_thread && is_chromium_message_window(owner)))
+        .then_some(owner)
     };
     let still_focused =
         || unsafe { GetForegroundWindow() == target } && focused_control(target) == focus;
@@ -317,20 +348,16 @@ fn copy_selection(
             continue;
         }
         let Some(writer) = fresh_owner() else {
-            // A different process now owns a later clipboard write.
             return Err("剪贴板内容已变化，请重新选择文字".into());
         };
         let attributable = || {
             if !lost_focus && still_focused() {
                 return true;
             }
-            // Once a second window in the same process has focus, its copy cannot
-            // be distinguished from ours by the clipboard process ID.
+            // 同进程的其他控件可能共用源窗口的剪贴板拥有者。
             let mut foreground_pid = 0;
             unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_pid)) };
-            foreground_pid != 0
-                && foreground_pid != target_pid
-                && unsafe { GetAncestor(writer, GA_ROOTOWNER) == GetAncestor(target, GA_ROOTOWNER) }
+            foreground_pid != 0 && foreground_pid != target_pid
         };
         if !attributable() {
             return Err("前台窗口已切换，请重新选择文字".into());

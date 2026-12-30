@@ -49,6 +49,7 @@ interface CompareStore {
   /** 改目标并持久化（下次打开面板还是这几个）。 */
   setTargets: (targets: CompareTarget[]) => Promise<void>;
   run: () => Promise<void>;
+  stop: (requestId: string) => Promise<boolean>;
   stopAll: () => Promise<void>;
   adopt: (requestId: string, conversationId: string | null) => Promise<void>;
   handleEvent: (event: SequencedChatEvent) => void;
@@ -144,14 +145,13 @@ export const useCompare = create<CompareStore>((set, get) => ({
     );
   },
 
+  stop: (requestId) => (
+    starting.has(requestId) ? api.chatCancel(requestId, true) : api.chatCancel(requestId)
+  ).catch(() => false),
+
   stopAll: async () => {
-    const running = get().results.filter((r) => r.streaming);
-    await Promise.all(
-      running.map(({ requestId }) => {
-        const cancellation = starting.has(requestId) ? api.chatCancel(requestId, true) : api.chatCancel(requestId);
-        return cancellation.catch(() => false);
-      }),
-    );
+    const { results, stop } = get();
+    await Promise.all(results.filter((result) => result.streaming).map(({ requestId }) => stop(requestId)));
   },
 
   adopt: async (requestId, conversationId) => {

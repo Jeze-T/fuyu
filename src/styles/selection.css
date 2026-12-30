@@ -63,6 +63,8 @@ nav {
   align-items: center;
   padding: 7px 11px;
   border-bottom: 1px solid light-dark(#d9deea, #494d5b);
+  cursor: move;
+  user-select: none;
 }
 
 .translation-actions {

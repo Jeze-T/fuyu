@@ -1,10 +1,8 @@
 //! 窗口相关命令。
 //!
-//! 前端**不**直接调用 `@tauri-apps/api/window` 的 show/hide/setSize，
-//! 而是调这些命令。好处：权限面收敛到 `core:default`，位置记忆、动画兜底、
-//! 模式持久化这些逻辑都留在 Rust 侧，前端只管渲染。
+//! 窗口操作使用应用命令，统一处理调用权限、位置记忆、动画兜底和模式持久化。
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::errors::{AppError, AppResult};
 use crate::storage::config::ConfigStore;
@@ -20,14 +18,8 @@ pub fn show_window(app: AppHandle) {
 #[tauri::command]
 pub fn hide_window(app: AppHandle) {
     if let Some(window) = manager::main_window(&app) {
-        manager::save_position(&window);
         manager::hide_with_animation(&window, HideReason::Explicit);
     }
-}
-
-#[tauri::command]
-pub fn hide_window_on_blur(app: AppHandle) {
-    manager::hide_main_on_blur(&app);
 }
 
 /// 前端退场动画播完后调用，取消兜底强制隐藏。
@@ -61,6 +53,14 @@ pub fn set_window_mode(
             .map_err(|e| AppError::internal(format!("切换窗口模式失败：{e}")))?;
     }
     Ok(())
+}
+
+/// 启动系统拖动。应用的调用白名单校验来源，Tauri 注入发起调用的窗口。
+#[tauri::command]
+pub async fn start_window_drag(window: WebviewWindow) -> AppResult<()> {
+    window
+        .start_dragging()
+        .map_err(|error| AppError::internal(format!("无法拖动窗口：{error}")))
 }
 
 /// 用户拖动窗口结束时前端调用一次，把位置记下来。

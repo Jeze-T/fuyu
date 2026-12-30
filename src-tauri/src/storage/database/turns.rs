@@ -21,6 +21,12 @@ pub struct AdmittedOutput<'a> {
     pub error: Option<&'a AppError>,
 }
 
+pub(crate) struct HistoryMessage {
+    pub message: ChatMessage,
+    pub status: MessageStatus,
+    pub reply_to_message_id: Option<String>,
+}
+
 impl Database {
     pub fn admission(&self, request_id: &str) -> AppResult<Option<AcceptedTurn>> {
         self.with_conn(|conn| Ok(read_admission(conn, request_id)?.map(|(turn, _, _)| turn)))
@@ -68,6 +74,14 @@ impl Database {
             // A supplied new ID is an allocation, never an alias for an existing conversation.
             let now = now_ms();
             if request.conversation_id.is_none() {
+                let was_deleted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleted_conversations WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if was_deleted {
+                    return Err(AppError::invalid("原会话已删除，不能重放该请求"));
+                }
                 tx.execute(
                     "INSERT INTO conversations
                        (id, title, provider_id, model_key, created_at, updated_at)
@@ -163,12 +177,12 @@ impl Database {
         })
     }
 
-    pub fn turn_context(
+    pub(crate) fn turn_context(
         &self,
         turn: &AcceptedTurn,
         include_reply: bool,
         after: Option<&str>,
-    ) -> AppResult<Option<Vec<ChatMessage>>> {
+    ) -> AppResult<Option<Vec<HistoryMessage>>> {
         let end = if include_reply {
             &turn.assistant_message_id
         } else {
@@ -193,20 +207,25 @@ impl Database {
                 (i64::MIN, i64::MIN)
             };
             let mut query = conn.prepare(
-                "SELECT id, role, content FROM messages
-                  WHERE conversation_id = ?1
-                    AND (created_at, rowid) > (?2, ?3) AND (created_at, rowid) <= (?4, ?5)
-                    AND (content != '' OR images_json IS NOT NULL)
-                  ORDER BY created_at, rowid",
+                "SELECT m.id, m.role, m.content, m.status, p.user_message_id
+                   FROM messages m LEFT JOIN reply_prompts p ON p.assistant_message_id = m.id
+                  WHERE m.conversation_id = ?1
+                    AND (m.created_at, m.rowid) > (?2, ?3) AND (m.created_at, m.rowid) <= (?4, ?5)
+                    AND (m.content != '' OR m.images_json IS NOT NULL)
+                  ORDER BY m.created_at, m.rowid",
             )?;
             let rows = query.query_map(
                 params![turn.conversation_id, start.0, start.1, end.0, end.1],
                 |row| {
-                    Ok(ChatMessage {
-                        id: Some(row.get(0)?),
-                        role: row.get(1)?,
-                        content: row.get(2)?,
-                        ..ChatMessage::default()
+                    Ok(HistoryMessage {
+                        message: ChatMessage {
+                            id: Some(row.get(0)?),
+                            role: row.get(1)?,
+                            content: row.get(2)?,
+                            ..ChatMessage::default()
+                        },
+                        status: MessageStatus::from_db(&row.get::<_, String>(3)?),
+                        reply_to_message_id: row.get(4)?,
                     })
                 },
             )?;
@@ -388,41 +407,27 @@ fn replace_turn(
 }
 
 fn user_for_reply(conn: &Connection, conversation_id: &str, reply: &str) -> AppResult<String> {
-    let bound = conn
+    let user = conn
         .query_row(
             "SELECT user_message_id FROM reply_prompts WHERE assistant_message_id = ?1",
             [reply],
             |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?;
-    if let Some(user) = bound {
-        let user =
-            user.ok_or_else(|| AppError::invalid("备份未记录这条回答的原始问题，无法安全重试"))?;
-        let intact = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM messages u JOIN messages a ON a.id = ?3
-                 WHERE u.id = ?2 AND u.conversation_id = ?1 AND a.conversation_id = ?1
-                   AND u.role = 'user' AND a.role = 'assistant'
-            )",
-            params![conversation_id, user, reply],
-            |row| row.get::<_, bool>(0),
-        )?;
-        return intact
-            .then_some(user)
-            .ok_or_else(|| AppError::invalid("该回答的原始问题已删除"));
-    }
-    conn.query_row(
-        "SELECT u.id FROM messages u JOIN messages a ON a.id = ?2
-          WHERE u.conversation_id = ?1 AND a.conversation_id = ?1
-            AND a.role = 'assistant' AND u.role = 'user'
-            AND u.rowid = (SELECT p.rowid FROM messages p
-                            WHERE p.conversation_id = ?1 AND (p.created_at,p.rowid) < (a.created_at,a.rowid)
-                            ORDER BY p.created_at DESC,p.rowid DESC LIMIT 1)",
-        params![conversation_id, reply],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()?
-    .ok_or_else(|| AppError::invalid("找不到此回答对应的问题"))
+        .optional()?
+        .flatten()
+        .ok_or_else(|| AppError::invalid("未记录这条回答的原始问题，无法安全重试"))?;
+    let intact = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM messages u JOIN messages a ON a.id = ?3
+             WHERE u.id = ?2 AND u.conversation_id = ?1 AND a.conversation_id = ?1
+               AND u.role = 'user' AND a.role = 'assistant'
+        )",
+        params![conversation_id, user, reply],
+        |row| row.get::<_, bool>(0),
+    )?;
+    intact
+        .then_some(user)
+        .ok_or_else(|| AppError::invalid("该回答的原始问题已删除"))
 }
 
 fn invalidate_summary(conn: &Connection, id: &str) -> AppResult<()> {
@@ -489,6 +494,90 @@ mod tests {
             provider_id: "provider",
             model_key: "M1",
         }
+    }
+
+    #[test]
+    fn deleted_conversation_cannot_be_recreated_by_a_first_turn_replay() {
+        let fixture = Fixture::new();
+        let request = request();
+        fixture.0.admit_turn(&target(), &request, None).unwrap();
+        let backup = fixture.0.export_backup().unwrap();
+        fixture.0.delete_history(None, &[]).unwrap();
+
+        let reopened = Database::open(&fixture.1.join("floatai.db")).unwrap();
+        assert!(reopened.replay_turn(&request).unwrap().is_none());
+        assert!(reopened.admit_turn(&target(), &request, None).is_err());
+        assert!(reopened.get_conversation("conversation").unwrap().is_none());
+        assert!(reopened.admission(&request.request_id).unwrap().is_none());
+        assert_eq!(reopened.import_backup(&backup).unwrap().imported, 1);
+    }
+
+    #[test]
+    fn backup_does_not_infer_legacy_prompt_from_compacted_rowids() {
+        let fixture = Fixture::new();
+        let source = &fixture.0;
+        let turn = source.admit_turn(&target(), &request(), None).unwrap();
+        // Older importers inserted the surviving messages in order without reply bindings.
+        source
+            .insert_message(
+                "conversation",
+                "user",
+                "unanswered",
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let orphan = source
+            .insert_message(
+                "conversation",
+                "assistant",
+                "reply to deleted question",
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut retry = request();
+        retry.request_id = "retry-orphan".into();
+        retry.mode = TurnMode::Retry;
+        retry.conversation_id = Some("conversation".into());
+        retry.new_conversation_id = None;
+        retry.target_message_id = Some(orphan.clone());
+        assert!(source.pending_user_input("conversation", &retry).is_err());
+        assert!(source.admit_turn(&target(), &retry, None).is_err());
+        assert!(source.admission(&retry.request_id).unwrap().is_none());
+        assert_eq!(
+            source
+                .list_messages("conversation")
+                .unwrap()
+                .last()
+                .unwrap()
+                .content,
+            "reply to deleted question"
+        );
+
+        let restored = Fixture::new();
+        let backup = source.export_backup().unwrap();
+        restored.0.import_backup(&backup).unwrap();
+        restored
+            .0
+            .with_conn(|conn| {
+                assert_eq!(
+                    user_for_reply(conn, "conversation", &turn.assistant_message_id)?,
+                    turn.user_message_id
+                );
+                assert!(user_for_reply(conn, "conversation", &orphan).is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -569,55 +658,58 @@ mod tests {
     }
 
     #[test]
-    fn an_old_image_still_uses_the_image_path_after_its_first_retry_clears_the_pixels() {
+    fn a_bound_v18_image_keeps_its_type_after_a_retry_clears_the_pixels() {
         let fixture = Fixture::new();
-        let conv = fixture
-            .0
-            .create_conversation("provider", "M1", None)
-            .unwrap();
+        let mut image = request();
+        image.mode = TurnMode::Image;
+        image.content = "draw".into();
+        let turn = fixture.0.admit_turn(&target(), &image, None).unwrap();
         fixture
             .0
-            .insert_message(&conv.id, "user", "draw", &[], None, None, None, None, None)
-            .unwrap();
-        let reply = fixture
-            .0
-            .insert_message(
-                &conv.id,
-                "assistant",
-                "drawn",
-                &["data:image/png;base64,AAAA".into()],
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let mut retry = request();
-        retry.mode = TurnMode::RetryImage;
-        retry.conversation_id = Some(conv.id.clone());
-        retry.new_conversation_id = None;
-        retry.target_message_id = Some(reply.clone());
-        fixture
-            .0
-            .admit_turn(
-                &TurnTarget {
-                    conversation_id: &conv.id,
-                    ..target()
+            .finalize_turn(
+                &turn,
+                AdmittedOutput {
+                    content: "drawn",
+                    reasoning: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    images: &["data:image/png;base64,AAAA".into()],
+                    status: MessageStatus::Ok,
+                    error: None,
                 },
-                &retry,
-                None,
             )
             .unwrap();
+        fixture
+            .0
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE reply_prompts; PRAGMA user_version = 18;")?;
+                conn.execute(
+                    "UPDATE messages SET generation_kind = NULL WHERE id = ?1",
+                    [&turn.assistant_message_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let upgraded = Database::open(&fixture.1.join("floatai.db")).unwrap();
+        let mut retry = request();
+        retry.request_id = "retry-image".into();
+        retry.mode = TurnMode::RetryImage;
+        retry.conversation_id = Some(turn.conversation_id.clone());
+        retry.new_conversation_id = None;
+        retry.target_message_id = Some(turn.assistant_message_id.clone());
+        upgraded.admit_turn(&target(), &retry, None).unwrap();
         let reopened = Database::open(&fixture.1.join("floatai.db")).unwrap();
-        let (page, _) = reopened.message_page(&conv.id, None, false, 20).unwrap();
+        let (page, _) = reopened
+            .message_page(&turn.conversation_id, None, false, 20)
+            .unwrap();
         let output = page.last().unwrap();
-        assert_eq!(output.id, reply);
+        assert_eq!(output.id, turn.assistant_message_id);
         assert!(output.images.is_empty());
         assert_eq!(output.generation_kind.as_deref(), Some("image"));
         assert_eq!(
             reopened
-                .pending_user_input(&conv.id, &retry)
+                .pending_user_input(&turn.conversation_id, &retry)
                 .unwrap()
                 .content,
             "draw"
